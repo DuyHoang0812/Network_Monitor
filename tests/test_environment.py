@@ -1,7 +1,7 @@
-import sys
-import socket
-import threading
 import json
+import socket
+import sys
+import threading
 import tomllib
 
 import psutil
@@ -22,10 +22,7 @@ def test_textual():
 
 
 def test_socket():
-    with socket.socket(
-        socket.AF_INET,
-        socket.SOCK_STREAM
-    ) as sock:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         assert sock.fileno() >= 0
 
 

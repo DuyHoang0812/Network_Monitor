@@ -10,7 +10,9 @@ from ._support import Diagnostics
 
 
 def _usage(current: Any, previous: Any) -> float | None:
-    deltas = {key: value - getattr(previous, key) for key, value in current._asdict().items()}
+    deltas = {
+        key: value - getattr(previous, key) for key, value in current._asdict().items()
+    }
     if any(value < 0 for value in deltas.values()):
         return None
     # Linux guest times are already included in user/nice; iowait is idle time.
@@ -34,14 +36,20 @@ class CPUCollector:
             if len(cores) == len(old_cores):
                 values = [_usage(now, old) for now, old in zip(cores, old_cores)]
                 if all(value is not None for value in values):
-                    result.per_core_percent = [value for value in values if value is not None]
+                    result.per_core_percent = [
+                        value for value in values if value is not None
+                    ]
         self._previous = total, cores
         result.physical_cores = self.diagnostics.attempt(
-            "cpu.physical_cores", lambda: psutil.cpu_count(logical=False), None,
+            "cpu.physical_cores",
+            lambda: psutil.cpu_count(logical=False),
+            None,
         )
         result.logical_cores = psutil.cpu_count()
         if result.physical_cores is None:
-            self.diagnostics.report("cpu.physical_cores", "Physical core count unavailable")
+            self.diagnostics.report(
+                "cpu.physical_cores", "Physical core count unavailable"
+            )
         freq = self.diagnostics.attempt("cpu.frequency", psutil.cpu_freq, None)
         if freq is None:
             self.diagnostics.report("cpu.frequency", "CPU frequency unavailable")
@@ -51,5 +59,7 @@ class CPUCollector:
             result.frequency_max_mhz = freq.max if freq.max > 0 else None
         load = self.diagnostics.attempt("cpu.load_average", psutil.getloadavg, None)
         if load is not None:
-            result.load_average_1m, result.load_average_5m, result.load_average_15m = load
+            result.load_average_1m, result.load_average_5m, result.load_average_15m = (
+                load
+            )
         return result

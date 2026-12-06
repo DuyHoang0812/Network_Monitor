@@ -6,14 +6,34 @@ from typing import Any
 
 import psutil
 
-from network_monitor.common.models import DiskIOMetrics, DiskMetrics, DiskPartitionMetrics
+from network_monitor.common.models import (
+    DiskIOMetrics,
+    DiskMetrics,
+    DiskPartitionMetrics,
+)
 
 from ._support import Diagnostics, rate
 
 PSEUDO_FILESYSTEMS = {
-    "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2",
-    "securityfs", "debugfs", "tracefs", "pstore", "configfs", "fusectl",
-    "mqueue", "hugetlbfs", "rpc_pipefs", "autofs", "binfmt_misc", "nsfs",
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "cgroup",
+    "cgroup2",
+    "securityfs",
+    "debugfs",
+    "tracefs",
+    "pstore",
+    "configfs",
+    "fusectl",
+    "mqueue",
+    "hugetlbfs",
+    "rpc_pipefs",
+    "autofs",
+    "binfmt_misc",
+    "nsfs",
 }
 
 
@@ -32,7 +52,9 @@ class DiskCollector:
             seen.add(part.mountpoint)
             item = DiskPartitionMetrics(part.device, part.mountpoint, part.fstype)
             usage = self.diagnostics.attempt(
-                "disk.partition", lambda: psutil.disk_usage(part.mountpoint), None,
+                "disk.partition",
+                lambda mount=part.mountpoint: psutil.disk_usage(mount),
+                None,
             )
             if usage is not None:
                 item.total_bytes, item.used_bytes = usage.total, usage.used
@@ -62,9 +84,13 @@ class DiskCollector:
 
     def collect(self) -> DiskMetrics:
         result = DiskMetrics()
-        result.partitions = self.diagnostics.attempt("disk.partitions", self._partitions, None)
+        result.partitions = self.diagnostics.attempt(
+            "disk.partitions", self._partitions, None
+        )
         counters = self.diagnostics.attempt(
-            "disk.io", lambda: psutil.disk_io_counters(perdisk=True, nowrap=False), None,
+            "disk.io",
+            lambda: psutil.disk_io_counters(perdisk=True, nowrap=False),
+            None,
         )
         now = time.monotonic()
         if counters is None:
@@ -76,7 +102,10 @@ class DiskCollector:
             old = self._previous.get(name)
             elapsed = now - old[0] if old else 0.0
             result.devices[name] = DiskIOMetrics(
-                current.read_bytes, current.write_bytes, current.read_count, current.write_count,
+                current.read_bytes,
+                current.write_bytes,
+                current.read_count,
+                current.write_count,
                 rate(current.read_bytes, old[1].read_bytes if old else None, elapsed),
                 rate(current.write_bytes, old[1].write_bytes if old else None, elapsed),
             )

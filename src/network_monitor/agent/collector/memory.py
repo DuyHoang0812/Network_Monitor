@@ -16,8 +16,13 @@ class MemoryCollector:
         ram = self.diagnostics.attempt("memory.ram", psutil.virtual_memory, None)
         if ram is not None:
             result.ram = RAMMetrics(
-                ram.total, ram.used, ram.available, ram.free,
-                getattr(ram, "cached", None), getattr(ram, "buffers", None), ram.percent,
+                ram.total,
+                ram.used,
+                ram.available,
+                ram.free,
+                getattr(ram, "cached", None),
+                getattr(ram, "buffers", None),
+                ram.percent,
             )
         swap = self.diagnostics.attempt("memory.swap", psutil.swap_memory, None)
         if swap is not None:

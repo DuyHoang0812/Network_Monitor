@@ -32,8 +32,12 @@ class SystemMetricsCollector:
             raise ValueError("agent_id must be a non-empty string")
         if not isinstance(agent_name, str) or not agent_name.strip():
             raise ValueError("agent_name must be a non-empty string")
-        if (isinstance(interval, bool) or not isinstance(interval, (int, float))
-                or not math.isfinite(interval) or interval <= 0):
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
+            or interval <= 0
+        ):
             raise ValueError("interval must be finite and greater than zero")
         self.agent_id = agent_id.strip()
         self.agent_name = agent_name.strip()
@@ -48,28 +52,43 @@ class SystemMetricsCollector:
         self.network = NetworkCollector(self._diagnostics)
         self.processes = ProcessCollector(self._diagnostics)
         for name in ("cpu", "disk", "network", "processes"):
-            self._diagnostics.attempt(f"{name}.baseline", getattr(self, name).collect, None)
-        logger.info("Collector initialized for agent %s (interval %.3fs)", self.agent_id, interval)
+            self._diagnostics.attempt(
+                f"{name}.baseline", getattr(self, name).collect, None
+            )
+        logger.info(
+            "Collector initialized for agent %s (interval %.3fs)",
+            self.agent_id,
+            interval,
+        )
 
     def collect(self) -> SystemMetricsSnapshot:
         with self._lock:
             started = time.monotonic()
             self._diagnostics.begin()
             snapshot = SystemMetricsSnapshot(
-                agent_id=self.agent_id, agent_name=self.agent_name,
+                agent_id=self.agent_id,
+                agent_name=self.agent_name,
                 timestamp=datetime.now(UTC).isoformat(),
             )
             for name in ("system", "cpu", "memory", "disk", "network", "processes"):
                 value = self._diagnostics.attempt(
-                    name, getattr(self, name).collect, getattr(snapshot, name),
+                    name,
+                    getattr(self, name).collect,
+                    getattr(snapshot, name),
                 )
+                if not isinstance(value, type(getattr(snapshot, name))):
+                    self._diagnostics.report(
+                        name, "Collector returned an invalid or unavailable section"
+                    )
+                    value = getattr(snapshot, name)
                 setattr(snapshot, name, value)
             snapshot.collection_errors = dict(self._diagnostics.errors)
             logger.debug("Snapshot collected in %.4fs", time.monotonic() - started)
             return snapshot
 
     def run(
-        self, on_snapshot: Callable[[SystemMetricsSnapshot], None],
+        self,
+        on_snapshot: Callable[[SystemMetricsSnapshot], None],
         stop_event: threading.Event | None = None,
     ) -> None:
         if not self._run_lock.acquire(blocking=False):

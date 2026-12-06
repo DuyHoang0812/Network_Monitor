@@ -21,7 +21,7 @@ class AgentConfig:
 def _table(data: dict[str, Any], name: str) -> dict[str, Any]:
     value = data.get(name)
     if not isinstance(value, dict):
-        raise ValueError(f"Missing or invalid [{name}] section")
+        raise TypeError(f"Missing or invalid [{name}] section")
     return value
 
 
@@ -37,16 +37,24 @@ def load_agent_config(path: Path) -> AgentConfig:
         data = tomllib.load(stream)
     agent = _table(data, "agent")
     collector = _table(data, "collector")
-    interval = collector.get("interval", 1.0)
-    if (isinstance(interval, bool) or not isinstance(interval, (int, float))
-            or not math.isfinite(interval) or interval <= 0):
+    interval = collector.get("interval")
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not math.isfinite(interval)
+        or interval <= 0
+    ):
         raise ValueError("[collector].interval must be finite and greater than zero")
     settings = data.get("logging", {})
     if not isinstance(settings, dict):
-        raise ValueError("[logging] must be a table")
+        raise TypeError("[logging] must be a table")
     level = settings.get("level", "INFO")
     if not isinstance(level, str) or level.upper() not in {
-        "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL",
+        "DEBUG",
+        "INFO",
+        "WARNING",
+        "ERROR",
+        "CRITICAL",
     }:
         raise ValueError("Invalid [logging].level")
     file = settings.get("file")
@@ -54,7 +62,10 @@ def load_agent_config(path: Path) -> AgentConfig:
         raise ValueError("[logging].file must be a non-empty path")
     # Relative log paths follow the working directory, matching Phase 01 config.
     return AgentConfig(
-        _text(agent, "id"), _text(agent, "name"), float(interval), level.upper(),
+        _text(agent, "id"),
+        _text(agent, "name"),
+        float(interval),
+        level.upper(),
         Path(file).expanduser() if file is not None else None,
     )
 
@@ -64,9 +75,14 @@ def configure_logging(config: AgentConfig) -> None:
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if config.log_file is not None:
         config.log_file.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(RotatingFileHandler(
-            config.log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8",
-        ))
+        handlers.append(
+            RotatingFileHandler(
+                config.log_file,
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+        )
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     for handler in logger.handlers[:]:
         logger.removeHandler(handler)

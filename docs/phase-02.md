@@ -1,11 +1,10 @@
 # Phase 02 — System Metrics Collector
 
-**Phase 02 — Implementation Completed, Pending User Testing.**
+**Phase 02 — Local Testing Passed, Pending VM Validation.**
 
-Chỉ triển khai collector chạy cục bộ. Chưa xác nhận kết quả trên máy thật/VM;
-chưa đánh dấu Phase 02 hoàn tất kiểm thử và chưa bắt đầu Phase 03.
-Không chạy ứng dụng, pytest, Ruff, coverage hoặc benchmark trong lần triển khai này.
-Giữ nguyên tests/test_environment.py, uv.lock và các file config Phase 01.
+Collector đã được kiểm thử cục bộ bằng unit/integration tests và kiểm tra CLI thực tế.
+Kết quả, các bản sửa lỗi và phép đo được ghi trong [Phase 02 Testing](phase-02-testing.md).
+Hai Ubuntu VM chưa được xác minh; Phase 03 chưa triển khai.
 
 ## Module
 
@@ -60,7 +59,8 @@ src/network_monitor/
 - `common/models.py`: dataclasses schema v1, to_dict(), to_json().
 - `common/config.py`: tomllib, validation, logging stderr + rotating file (5 MiB,
   3 bản lưu), tự tạo thư mục log; không tạo handler trùng khi cấu hình lại.
-- `agent/__main__.py`: argparse, summary, JSON Lines, Ctrl+C và mã thoát.
+- `agent/__main__.py`: argparse, summary, JSON Lines, Ctrl+C qua signal flag
+  (không raise giữa Event.wait), khôi phục handler cũ và mã thoát.
 
 `pyproject.toml` giữ nguyên dependencies, khai báo build module `network_monitor`
 và sửa console entry point `networkmonitor` sang CLI Agent. Package dùng đúng
@@ -162,7 +162,7 @@ và file, không xen vào stdout. Nhấn Ctrl+C để dừng. Mã thoát: 0 khi 
 2 khi config/logging không hợp lệ, 1 khi lỗi nghiêm trọng khi collection/output.
 
 Cấu hình đọc `[agent].id`, `[agent].name` là chuỗi không rỗng; `[collector].interval`
-là số hữu hạn > 0 (mặc định 1.0 khi thiếu giá trị). Các section `[server]` và
+là trường bắt buộc, số hữu hạn > 0. Constructor Python vẫn mặc định interval=1.0. Các section `[server]` và
 `[connection]` được giữ nguyên và chưa sử dụng. `[logging].level` hỗ trợ DEBUG,
 INFO, WARNING, ERROR, CRITICAL; đường dẫn file tương đối tính từ working directory.
 Trên VM thứ hai, người dùng tự đặt ID/name riêng `server-02`; IP NAT có thể giống
@@ -196,15 +196,17 @@ Không có phụ thuộc Admin, TCP hoặc Textual trong collector.
    Collector phải tiếp tục và ghi nhận lỗi cục bộ; không cần cấp quyền root.
 6. Chạy liên tục lâu hơn, dùng Ctrl+C, xem logs/agent.log; xác nhận log không chứa
    snapshot mỗi giây, có log dừng và cảnh báo lặp được hạn chế.
-7. Khi sẵn sàng, tự chạy các công cụ môi trường Phase 01 (không thêm test mới):
+7. Chạy lại bộ kiểm thử Phase 01 và Phase 02:
 
 ```bash
-uv run pytest tests/test_environment.py
-uv run ruff check src/network_monitor
+uv run pytest -v
+uv run pytest --cov=network_monitor --cov-report=term-missing
+uv run ruff check .
+uv run ruff format --check .
 ```
 
-Các bước/lệnh trên là hướng dẫn để người dùng thực hiện, chưa được chạy trong
-lần triển khai này. Chỉ chuyển sang Phase 03 sau khi người dùng xác nhận kết quả.
+Các lệnh kiểm thử đã được chạy cục bộ; xem báo cáo kết quả chi tiết. Chạy lại CLI
+trên server-01 và server-02 trước khi xác nhận hoàn tất Phase 02.
 
 ## Giới hạn
 

@@ -27,7 +27,9 @@ class NetworkCollector:
         addresses = d.attempt("network.addresses", psutil.net_if_addrs, None)
         stats = d.attempt("network.stats", psutil.net_if_stats, None)
         counters = d.attempt(
-            "network.io", lambda: psutil.net_io_counters(pernic=True, nowrap=False), None,
+            "network.io",
+            lambda: psutil.net_io_counters(pernic=True, nowrap=False),
+            None,
         )
         now = time.monotonic()
         if addresses is None and stats is None and counters is None:
@@ -43,10 +45,15 @@ class NetworkCollector:
             entries = (addresses or {}).get(name)
             info = (stats or {}).get(name)
             if entries is not None:
-                item.ipv4_addresses = [a.address for a in entries if a.family == socket.AF_INET]
-                item.ipv6_addresses = [a.address for a in entries if a.family == socket.AF_INET6]
+                item.ipv4_addresses = [
+                    a.address for a in entries if a.family == socket.AF_INET
+                ]
+                item.ipv6_addresses = [
+                    a.address for a in entries if a.family == socket.AF_INET6
+                ]
                 item.mac_address = next(
-                    (a.address for a in entries if a.family == psutil.AF_LINK), None,
+                    (a.address for a in entries if a.family == psutil.AF_LINK),
+                    None,
                 )
             flags = getattr(info, "flags", "") if info else ""
             ips = (item.ipv4_addresses or []) + (item.ipv6_addresses or [])
@@ -61,14 +68,21 @@ class NetworkCollector:
             if current is not None:
                 old = self._previous.get(name)
                 elapsed = now - old[0] if old else 0.0
-                item.bytes_sent, item.bytes_received = current.bytes_sent, current.bytes_recv
+                item.bytes_sent, item.bytes_received = (
+                    current.bytes_sent,
+                    current.bytes_recv,
+                )
                 item.packets_sent = current.packets_sent
                 item.packets_received = current.packets_recv
                 item.upload_speed_bps = rate(
-                    current.bytes_sent, old[1].bytes_sent if old else None, elapsed,
+                    current.bytes_sent,
+                    old[1].bytes_sent if old else None,
+                    elapsed,
                 )
                 item.download_speed_bps = rate(
-                    current.bytes_recv, old[1].bytes_recv if old else None, elapsed,
+                    current.bytes_recv,
+                    old[1].bytes_recv if old else None,
+                    elapsed,
                 )
             interfaces.append(item)
         result = NetworkMetrics(interfaces=interfaces)
@@ -87,7 +101,12 @@ class NetworkCollector:
                     if all(value is not None for value in values):
                         setattr(result.totals, attr, sum(values))
         elif members & unknown:
-            d.report("network.loopback", "Unable to classify all interfaces; totals unavailable")
+            d.report(
+                "network.loopback",
+                "Unable to classify all interfaces; totals unavailable",
+            )
         self._members = members if counters is not None else None
-        self._previous = {name: (now, value) for name, value in (counters or {}).items()}
+        self._previous = {
+            name: (now, value) for name, value in (counters or {}).items()
+        }
         return result

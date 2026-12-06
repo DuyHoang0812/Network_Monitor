@@ -2,9 +2,11 @@
 
 import argparse
 import logging
+import signal
 import sys
 import threading
 from pathlib import Path
+from types import FrameType
 
 from network_monitor.agent.collector import SystemMetricsCollector
 from network_monitor.common.config import configure_logging, load_agent_config
@@ -13,7 +15,23 @@ from network_monitor.common.models import SystemMetricsSnapshot
 logger = logging.getLogger("network_monitor.agent")
 
 
-def _number(value: float | int | None, unit: str = "") -> str:
+class _AgentStopEvent(threading.Event):
+    """Observe SIGINT without raising asynchronously inside Condition.wait()."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.interrupted = False
+
+    def is_set(self) -> bool:
+        return self.interrupted or super().is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.interrupted:
+            return True
+        return super().wait(timeout) or self.interrupted
+
+
+def _number(value: float | None, unit: str = "") -> str:
     return "N/A" if value is None else f"{value:.1f}{unit}"
 
 
@@ -36,19 +54,30 @@ def summary(snapshot: SystemMetricsSnapshot) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Collect local Linux system metrics")
     parser.add_argument("--config", type=Path, default=Path("config/agent.toml"))
-    parser.add_argument("--once", action="store_true", help="Output one sampled snapshot")
+    parser.add_argument(
+        "--once", action="store_true", help="Output one sampled snapshot"
+    )
     parser.add_argument("--json", action="store_true", help="Output JSON Lines")
     args = parser.parse_args()
     try:
         config = load_agent_config(args.config)
         configure_logging(config)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         print(f"ERROR: Cannot load Agent configuration/logging: {exc}", file=sys.stderr)
         return 2
-    stop = threading.Event()
+    stop = _AgentStopEvent()
+
+    def request_stop(_signum: int, _frame: FrameType | None) -> None:
+        # Only assign a flag: acquiring the Event lock from a signal handler
+        # could deadlock if SIGINT arrives while wait() holds that same lock.
+        stop.interrupted = True
+
+    previous_sigint = signal.signal(signal.SIGINT, request_stop)
     logger.info("Agent starting: %s (%s)", config.agent_id, config.agent_name)
     try:
-        collector = SystemMetricsCollector(config.agent_id, config.agent_name, config.interval)
+        collector = SystemMetricsCollector(
+            config.agent_id, config.agent_name, config.interval
+        )
 
         def output(snapshot: SystemMetricsSnapshot) -> None:
             print(snapshot.to_json() if args.json else summary(snapshot), flush=True)
@@ -57,12 +86,14 @@ def main() -> int:
 
         collector.run(output, stop)
     except KeyboardInterrupt:
-        stop.set()
+        # run() has already unwound in this thread. Do not reacquire an Event
+        # lock whose wait/set operation may have been interrupted by SIGINT.
         logger.info("Agent interrupted; stopping safely")
     except Exception:
         logger.exception("Agent stopped after a fatal collection/output error")
         return 1
     finally:
+        signal.signal(signal.SIGINT, previous_sigint)
         logger.info("Agent stopped")
     return 0
 
