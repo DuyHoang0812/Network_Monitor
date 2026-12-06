@@ -6,6 +6,9 @@ backlog = 32
 
 [monitor]
 heartbeat_timeout = 10.0
+registration_timeout = 5.0
+io_timeout = 1.0
+max_message_size = 16777216
 history_size = 120
 
 [tui]

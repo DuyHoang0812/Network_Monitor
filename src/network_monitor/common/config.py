@@ -92,3 +92,86 @@ def configure_logging(config: AgentConfig) -> None:
         logger.addHandler(handler)
     logger.setLevel(config.log_level)
     logger.propagate = False
+
+
+@dataclass(frozen=True)
+class ConnectionConfig:
+    host: str = "127.0.0.1"
+    port: int = 9000
+    heartbeat_interval: float = 3.0
+    heartbeat_timeout: float = 10.0
+    reconnect_interval: float = 5.0
+    connect_timeout: float = 5.0
+    registration_timeout: float = 5.0
+    io_timeout: float = 1.0
+    max_message_size: int = 16 * 1024 * 1024
+    max_connections: int = 32
+    backlog: int = 32
+
+    def __post_init__(self):
+        if not isinstance(self.host, str) or not self.host.strip():
+            raise ValueError("host must not be empty")
+        for key in ("port", "max_message_size", "max_connections", "backlog"):
+            value = getattr(self, key)
+            limit = 65535 if key == "port" else 2**32 - 1
+            if type(value) is not int or not 0 < value <= limit:
+                raise ValueError(f"Invalid {key}")
+        for key in (
+            "heartbeat_interval",
+            "heartbeat_timeout",
+            "reconnect_interval",
+            "connect_timeout",
+            "registration_timeout",
+            "io_timeout",
+        ):
+            value = getattr(self, key)
+            if (
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"Invalid {key}")
+        if self.heartbeat_timeout <= self.heartbeat_interval:
+            raise ValueError("heartbeat_timeout must exceed heartbeat_interval")
+
+
+def load_connection_config(path: Path, *, admin=False):
+    with path.open("rb") as stream:
+        data = tomllib.load(stream)
+    server = _table(data, "server")
+    options = _table(data, "monitor" if admin else "connection")
+    keys = ConnectionConfig.__dataclass_fields__
+    values = {k: v for k, v in server.items() if k in keys}
+    values.update({k: v for k, v in options.items() if k in keys})
+    if admin:
+        values["heartbeat_interval"] = min(
+            3.0, values.get("heartbeat_timeout", 10.0) / 2
+        )
+    return ConnectionConfig(**values)
+
+
+def load_hosts(path: Path):
+    with path.open("rb") as stream:
+        data = tomllib.load(stream)
+    hosts = data.get("hosts")
+    if not isinstance(hosts, list):
+        raise TypeError("hosts must be an array of tables")
+    result = set()
+    for host in hosts:
+        identity = _text(host, "id")
+        if type(host.get("enabled", True)) is not bool or identity in result:
+            raise ValueError("Invalid or duplicate host")
+        if host.get("enabled", True):
+            result.add(identity)
+    return result
+
+
+def load_admin_logging(path: Path):
+    with path.open("rb") as stream:
+        data = tomllib.load(stream)
+    settings = data.get("logging", {})
+    level = settings.get("level", "INFO")
+    if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        raise ValueError("Invalid logging level")
+    file = settings.get("file")
+    return AgentConfig("admin", "Admin", 1, level, Path(file) if file else None)

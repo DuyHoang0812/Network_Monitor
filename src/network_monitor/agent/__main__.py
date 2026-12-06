@@ -8,8 +8,13 @@ import threading
 from pathlib import Path
 from types import FrameType
 
+from network_monitor.agent.client import TCPClient
 from network_monitor.agent.collector import SystemMetricsCollector
-from network_monitor.common.config import configure_logging, load_agent_config
+from network_monitor.common.config import (
+    configure_logging,
+    load_agent_config,
+    load_connection_config,
+)
 from network_monitor.common.models import SystemMetricsSnapshot
 
 logger = logging.getLogger("network_monitor.agent")
@@ -58,10 +63,16 @@ def main() -> int:
         "--once", action="store_true", help="Output one sampled snapshot"
     )
     parser.add_argument("--json", action="store_true", help="Output JSON Lines")
+    parser.add_argument(
+        "--connect", action="store_true", help="Stream metrics to Admin"
+    )
     args = parser.parse_args()
+    if args.connect and (args.once or args.json):
+        parser.error("--connect cannot be combined with --once or --json")
     try:
         config = load_agent_config(args.config)
         configure_logging(config)
+        network = load_connection_config(args.config) if args.connect else None
     except (OSError, ValueError, TypeError) as exc:
         print(f"ERROR: Cannot load Agent configuration/logging: {exc}", file=sys.stderr)
         return 2
@@ -73,6 +84,8 @@ def main() -> int:
         stop.interrupted = True
 
     previous_sigint = signal.signal(signal.SIGINT, request_stop)
+    previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
+    client = None
     logger.info("Agent starting: %s (%s)", config.agent_id, config.agent_name)
     try:
         collector = SystemMetricsCollector(
@@ -84,7 +97,9 @@ def main() -> int:
             if args.once:
                 stop.set()
 
-        collector.run(output, stop)
+        if network:
+            client = TCPClient(network, config.agent_id, config.agent_name).start()
+        collector.run(client.submit if client else output, stop)
     except KeyboardInterrupt:
         # run() has already unwound in this thread. Do not reacquire an Event
         # lock whose wait/set operation may have been interrupted by SIGINT.
@@ -93,6 +108,9 @@ def main() -> int:
         logger.exception("Agent stopped after a fatal collection/output error")
         return 1
     finally:
+        if client:
+            client.stop()
+        signal.signal(signal.SIGTERM, previous_sigterm)
         signal.signal(signal.SIGINT, previous_sigint)
         logger.info("Agent stopped")
     return 0

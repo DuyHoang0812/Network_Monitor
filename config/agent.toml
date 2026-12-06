@@ -3,7 +3,7 @@ id = "server-01"
 name = "Ubuntu Server 01"
 
 [server]
-host = "192.168.41.105"
+host = "<ADMIN_IP>"
 port = 9000
 
 [collector]
@@ -11,6 +11,7 @@ interval = 1.0
 
 [connection]
 heartbeat_interval = 3.0
+heartbeat_timeout = 10.0
 reconnect_interval = 5.0
 connect_timeout = 5.0
 
