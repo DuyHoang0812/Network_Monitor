@@ -1,0 +1,31 @@
+[project]
+name = "networkmonitor"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "DuyHoang0812", email = "duyhoangjs@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "psutil>=7.2.2",
+    "textual>=8.2.8",
+]
+
+[project.scripts]
+networkmonitor = "network_monitor.agent.__main__:main"
+
+[tool.uv.build-backend]
+module-name = "network_monitor"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+    "textual-dev>=1.8.0",
+]

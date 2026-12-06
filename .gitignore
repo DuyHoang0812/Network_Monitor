@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environment
+.venv/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Development
+.ruff_cache/
+
+# Build
+build/
+dist/
+
+# Logs
+logs/
+*.log
+
+# Secrets
+.env
+.env.*
+config/secrets.toml
+
+# Editors
+.vscode/
+.idea/

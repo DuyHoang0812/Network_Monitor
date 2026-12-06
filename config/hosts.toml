@@ -1,0 +1,9 @@
+[[hosts]]
+id = "server-01"
+name = "Ubuntu Server 01"
+enabled = true
+
+[[hosts]]
+id = "server-02"
+name = "Ubuntu Server 02"
+enabled = true
