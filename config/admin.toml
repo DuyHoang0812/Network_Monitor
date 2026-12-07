@@ -10,10 +10,12 @@ registration_timeout = 5.0
 io_timeout = 1.0
 max_message_size = 16777216
 history_size = 120
+# Metrics freshness is independent of the transport heartbeat timeout.
+metrics_stale_after = 5.0
 
 [tui]
 refresh_interval = 1.0
 
 [logging]
-level = "INFO"
+level = "DEBUG"
 file = "logs/admin.log"

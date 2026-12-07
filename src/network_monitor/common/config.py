@@ -8,6 +8,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+from network_monitor.common.events import freeze
+
 
 @dataclass(frozen=True)
 class AgentConfig:
@@ -151,19 +153,80 @@ def load_connection_config(path: Path, *, admin=False):
 
 
 def load_hosts(path: Path):
+    """Compatibility API: enabled IDs, as in Phase 03."""
+    return {host.agent_id for host in load_host_configs(path) if host.enabled}
+
+
+@dataclass(frozen=True)
+class HostConfig:
+    agent_id: str
+    name: str
+    enabled: bool = True
+    metadata: Any = None
+
+    def __post_init__(self):
+        if not isinstance(self.agent_id, str) or not self.agent_id.strip():
+            raise ValueError("Invalid host ID")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Invalid host name")
+        if type(self.enabled) is not bool:
+            raise ValueError("Invalid host enabled flag")
+        object.__setattr__(self, "metadata", freeze(self.metadata or {}))
+
+
+def load_host_configs(path: Path) -> tuple[HostConfig, ...]:
+    """Preserve configuration order and metadata, including disabled hosts."""
     with path.open("rb") as stream:
         data = tomllib.load(stream)
     hosts = data.get("hosts")
     if not isinstance(hosts, list):
         raise TypeError("hosts must be an array of tables")
-    result = set()
+    result = []
+    seen = set()
     for host in hosts:
+        if not isinstance(host, dict):
+            raise TypeError("Each host must be a table")
         identity = _text(host, "id")
-        if type(host.get("enabled", True)) is not bool or identity in result:
+        if type(host.get("enabled", True)) is not bool or identity in seen:
             raise ValueError("Invalid or duplicate host")
-        if host.get("enabled", True):
-            result.add(identity)
-    return result
+        seen.add(identity)
+        result.append(
+            HostConfig(
+                identity,
+                _text(host, "name") if "name" in host else identity,
+                host.get("enabled", True),
+                {k: v for k, v in host.items() if k not in {"id", "name", "enabled"}},
+            )
+        )
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class MonitorConfig:
+    history_size: int = 120
+    metrics_stale_after: float = 5.0
+
+    def __post_init__(self):
+        if type(self.history_size) is not int or self.history_size <= 0:
+            raise ValueError("history_size must be a positive integer")
+        if (
+            type(self.metrics_stale_after) not in (int, float)
+            or not math.isfinite(self.metrics_stale_after)
+            or self.metrics_stale_after <= 0
+        ):
+            raise ValueError("metrics_stale_after must be finite and positive")
+
+
+def load_monitor_config(path: Path) -> MonitorConfig:
+    with path.open("rb") as stream:
+        monitor = _table(tomllib.load(stream), "monitor")
+    return MonitorConfig(
+        **{
+            key: monitor[key]
+            for key in MonitorConfig.__dataclass_fields__
+            if key in monitor
+        }
+    )
 
 
 def load_admin_logging(path: Path):

@@ -1,374 +1,1488 @@
 # Network Monitor — Phase 03: TCP Socket & Protocol
 
-## 1. Tổng quan
+## 1. Tổng quan giai đoạn
 
-Đã triển khai TCP transport giữa Agent và Admin, giữ nguyên Collector Phase 02.
-Local verification được ghi nhận bên dưới. **VM verification: pending**; chưa có quyền
-truy cập hai VM để xác nhận giao tiếp thực tế. Không commit hoặc push.
+Phase 03 tập trung xây dựng tầng giao tiếp mạng giữa Monitoring Agent và Admin Monitor bằng TCP Socket thuần của Python.
 
-## 2. Mục tiêu và phạm vi
+Monitoring Agent có khả năng chủ động kết nối đến Admin, đăng ký Agent ID, truyền toàn bộ System Metrics Snapshot theo thời gian thực, duy trì heartbeat và tự động kết nối lại khi xảy ra sự cố mạng hoặc Admin khởi động lại.
 
-Agent chủ động kết nối, đăng ký ID, gửi toàn bộ snapshot schema 1, heartbeat riêng,
-tự reconnect khi Admin khởi động lại. Admin hỗ trợ nhiều connection đồng thời với
-giới hạn tài nguyên. Không có Registry nghiệp vụ, Metrics Store, lịch sử hoặc TUI.
+Phase 03 tái sử dụng toàn bộ System Metrics Collector đã hoàn thành trong Phase 02, không thay đổi cấu trúc dữ liệu, công thức thu thập thông số hoặc cơ chế quản lý baseline.
 
-## 3. Technology Stack
+Mục tiêu:
 
-Python 3.12.16, uv, psutil, dataclasses, TOML/tomllib, argparse, logging, threading,
-socket, struct, select, JSON, pytest/pytest-cov và Ruff. Không thêm dependency;
-`uv.lock` không thay đổi. Textual đã tồn tại trong dependency từ trước, không được
-sử dụng trong Phase 03.
+- Xây dựng TCP Client và TCP Server.
+- Chuẩn hóa giao thức truyền thông.
+- Truyền System Metrics Snapshot qua mạng.
+- Xây dựng cơ chế đăng ký Agent.
+- Duy trì và kiểm tra trạng thái kết nối bằng heartbeat.
+- Tự động kết nối lại khi mất kết nối.
+- Hỗ trợ nhiều TCP connection đồng thời.
+- Xử lý lỗi giao thức và lỗi mạng.
+- Đảm bảo graceful shutdown.
+- Chuẩn bị nền tảng cho Multi-Agent System ở Phase 04.
 
-## 4. Cấu trúc và file
+Chưa triển khai Agent Registry nghiệp vụ, Metrics Store, Historical Metrics hoặc Textual TUI.
 
-| File | Vai trò |
+---
+
+## 2. Technology Stack
+
+Giữ nguyên Technology Stack đã thống nhất trong các giai đoạn trước.
+
+| Công nghệ | Mục đích |
 |---|---|
-| `common/protocol/__init__.py` | Envelope, schema validation, codec, framing, socket cleanup |
-| `common/config.py` | Giữ AgentConfig; thêm ConnectionConfig, loaders Admin/connection/hosts |
-| `agent/client.py` | TCP client, latest buffer, reconnect, heartbeat, lifecycle |
-| `agent/__main__.py` | Thêm `--connect`, SIGTERM và network cleanup |
-| `admin/server.py` | Bounded thread-per-connection server, allowlist, callback |
-| `admin/__main__.py` | Admin CLI và shutdown |
-| `config/agent.toml`, `config/admin.toml` | Default timeout và placeholder địa chỉ Admin |
-| `tests/test_protocol.py` | Codec, framing, invalid inputs, EOF và deadlines |
-| `tests/test_network_config_cli.py` | Config validation, CLI, signal wiring |
-| `tests/integration/test_tcp_runtime.py` | TCP thật, recovery, hai collector, isolation, failure injection |
-| `tests/integration/test_tcp_signals.py` | SIGINT/SIGTERM với subprocess thật |
-| `scripts/validate_phase03.py` | Benchmark real collector qua loopback, Admin restart |
-| `README.md`, `docs/phase-03.md` | Usage và bàn giao |
+| Python 3.12.16 | Ngôn ngữ lập trình |
+| uv | Quản lý project và dependencies |
+| psutil | Thu thập thông số hệ thống |
+| socket | TCP Client và TCP Server |
+| struct | Length-Prefixed Framing |
+| select | Theo dõi trạng thái socket và nonblocking connect |
+| JSON | Serialize và deserialize message |
+| dataclasses | Data Models và schema validation |
+| threading | Concurrent connections và network workers |
+| threading.Event | Điều phối reconnect và shutdown |
+| time.monotonic | Scheduling, deadline và timeout |
+| TOML, tomllib | Configuration Management |
+| argparse | Agent CLI và Admin CLI |
+| Logging | Nhật ký hoạt động và xử lý lỗi |
+| pytest, pytest-cov | Testing và Coverage |
+| Ruff | Lint và format |
 
-Collector, models, tests Phase 02 và script validate_phase02 giữ nguyên. Tài liệu
-Phase 02 chỉ sửa tham chiếu đến hai file đã xóa; giữ nguyên kết quả lịch sử. Các
-thay đổi/tệp xóa của người phát triển có trước nhiệm vụ được bảo toàn.
+Không bổ sung third-party dependency mới.
 
-## 5. Kiến trúc TCP
+Không thay đổi `uv.lock`.
+
+Textual đã tồn tại trong dependencies nhưng chưa được sử dụng trong Phase 03.
+
+---
+
+## 3. Cấu trúc dự án hiện tại
 
 ```text
-Collector (main thread CLI)
-  -> submit(snapshot), lock ngắn, latest slot
-  -> client worker: connect/register, heartbeat + metrics sender
-  <- ACK receiver worker, chỉ tồn tại trong connection được chấp nhận
-  -> TCP -> Admin accept thread
-              -> tối đa max_connections session threads
-              -> validation -> on_metrics(envelope)
+NetworkMonitor/
+├── config/
+│   ├── admin.toml
+│   ├── agent.toml
+│   └── hosts.toml
+├── src/
+│   └── network_monitor/
+│       ├── __init__.py
+│       ├── admin/
+│       │   ├── __init__.py
+│       │   ├── __main__.py
+│       │   └── server.py
+│       ├── agent/
+│       │   ├── __init__.py
+│       │   ├── __main__.py
+│       │   ├── client.py
+│       │   └── collector/
+│       │       ├── __init__.py
+│       │       ├── _support.py
+│       │       ├── system.py
+│       │       ├── cpu.py
+│       │       ├── memory.py
+│       │       ├── disk.py
+│       │       ├── network.py
+│       │       ├── process.py
+│       │       └── collector.py
+│       ├── common/
+│       │   ├── __init__.py
+│       │   ├── config.py
+│       │   ├── models.py
+│       │   └── protocol/
+│       │       └── __init__.py
+│       └── tui/
+│           └── __init__.py
+├── tests/
+│   ├── conftest.py
+│   ├── test_environment.py
+│   ├── test_config.py
+│   ├── test_models.py
+│   ├── test_agent_cli.py
+│   ├── test_protocol.py
+│   ├── test_network_config_cli.py
+│   ├── collector/
+│   │   └── ...
+│   └── integration/
+│       ├── test_agent_runtime.py
+│       ├── test_tcp_runtime.py
+│       └── test_tcp_signals.py
+├── scripts/
+│   ├── validate_phase02.py
+│   └── validate_phase03.py
+├── docs/
+│   ├── phase-01.md
+│   ├── phase-02.md
+│   └── phase-03.md
+├── deploy/
+├── logs/
+├── .gitignore
+├── .python-version
+├── pyproject.toml
+├── uv.lock
+└── README.md
 ```
 
-Mỗi socket chỉ có một writer, nên các frame không xen kẽ. Collector không biết
-socket, tiếp tục sampling và giữ baseline khi offline. Heartbeat được kiểm tra
-mỗi vòng network worker, kể cả không có snapshot; sendall có timeout hữu hạn.
-Socket lỗi/timeout trong frame luôn đóng, không cố đọc lại stream mất đồng bộ.
+Collector, Data Models, regression tests và validation script của Phase 02 được giữ nguyên.
 
-## 6. Message Protocol
+Hai tài liệu `docs/phase-02-testing.md` và `docs/phase-02-runtime.json` đã được người phát triển chủ động xóa và không được khôi phục.
+
+Toàn bộ kết quả Phase 03 được tổng hợp trong một tài liệu duy nhất là `docs/phase-03.md`.
+
+---
+
+## 4. Kiến trúc hệ thống
+
+```text
+Ubuntu Server 01
+└── Monitoring Agent
+    ├── SystemMetricsCollector
+    ├── SystemMetricsSnapshot
+    ├── Latest Snapshot Buffer
+    └── TCP Client
+           │
+           │ TCP / JSON
+           │ Length-Prefixed Framing
+           │
+           ▼
+    Admin Monitor — Linux
+    ├── TCP Server
+    │   └── 0.0.0.0:9000
+    ├── Connection Handlers
+    ├── Registration Validation
+    ├── Heartbeat Management
+    ├── Protocol Validation
+    └── Metrics Callback
+           ▲
+           │
+           │ TCP / JSON
+           │ Length-Prefixed Framing
+           │
+Ubuntu Server 02
+└── Monitoring Agent
+    ├── SystemMetricsCollector
+    ├── SystemMetricsSnapshot
+    ├── Latest Snapshot Buffer
+    └── TCP Client
+```
+
+Agent chủ động thiết lập kết nối đến Admin thông qua TCP.
+
+Admin không cần chủ động kết nối đến từng Agent và không yêu cầu các Agent giao tiếp trực tiếp với nhau.
+
+SystemMetricsCollector hoạt động độc lập với tầng network.
+
+TCP Server cung cấp callback nhận dữ liệu đã được xác minh để phục vụ Phase 04.
+
+---
+
+## 5. Các module đã triển khai
+
+| Module | Chức năng |
+|---|---|
+| `common/protocol/__init__.py` | Message Protocol, Encoding, Decoding, Framing, Schema Validation |
+| `common/config.py` | AgentConfig, ConnectionConfig, Admin Configuration, Hosts Loader |
+| `agent/client.py` | TCP Client, Registration, Metrics Transmission, Heartbeat, Reconnect, Latest Buffer |
+| `agent/__main__.py` | Standalone CLI, Network Mode, Signal Handling |
+| `admin/server.py` | TCP Server, Accept Loop, Connection Handling, Registration, Allowlist, Callback |
+| `admin/__main__.py` | Admin CLI, Logging, Graceful Shutdown |
+| `tests/test_protocol.py` | Protocol, Codec, Framing và Validation Tests |
+| `tests/test_network_config_cli.py` | Configuration, CLI và Signal Tests |
+| `tests/integration/test_tcp_runtime.py` | TCP Integration, Recovery, Multiple Connections và Failure Isolation |
+| `tests/integration/test_tcp_signals.py` | SIGINT và SIGTERM Testing bằng subprocess |
+| `scripts/validate_phase03.py` | Runtime Benchmark và Admin Restart Validation |
+
+---
+
+## 6. TCP Message Protocol
+
+Giao thức truyền thông sử dụng JSON UTF-8 với message envelope thống nhất.
 
 ```json
-{"protocol_version":1,"type":"heartbeat","agent_id":"server-01","timestamp":"2026-12-06T10:00:00Z","payload":{}}
+{
+  "protocol_version": 1,
+  "type": "metrics",
+  "agent_id": "server-01",
+  "timestamp": "2026-12-06T10:00:00Z",
+  "payload": {}
+}
 ```
 
-UTC ISO 8601 (`Z` hoặc `+00:00`). `protocol_version=1` độc lập với
-`payload.schema_version=1` của register/metrics. Agent ID là định danh, không dùng
-IP hay MAC. Không có message thực thi command.
+Các trường:
 
-## 7. Framing
+| Field | Ý nghĩa |
+|---|---|
+| protocol_version | Phiên bản giao thức truyền thông |
+| type | Loại message |
+| agent_id | Định danh duy nhất của Agent |
+| timestamp | Thời điểm tạo message theo UTC ISO 8601 |
+| payload | Nội dung message |
 
-4 byte unsigned big-endian (`!I`) chứa số byte UTF-8 JSON, tiếp theo đúng N bytes.
-Default tối đa 16 MiB. Kiểm tra header trước khi đọc body. `recv_exact` đọc chunk
-không quá 64 KiB, giữ bytes đã nhận cho đến đủ; deadline tuyệt đối áp dụng cả
-header/body nên trickle traffic không kéo dài connection vô hạn. `sendall` xử lý
-partial writes. Timeout/EOF giữa frame kết thúc connection.
+Quy ước:
 
-## 8. Message types và validation
+- Protocol version: 1.
+- System Metrics Snapshot schema version: 1.
+- Protocol version và snapshot schema version độc lập với nhau.
+- Timestamp sử dụng UTC.
+- JSON sử dụng UTF-8.
+- Không chấp nhận NaN, Infinity hoặc numeric overflow.
+- Không sử dụng IP address hoặc MAC address làm định danh.
+- Không hỗ trợ message thực thi command từ xa.
 
-| Type | Hướng | Payload |
+### Message Types
+
+| Message Type | Hướng truyền | Chức năng |
 |---|---|---|
-| register | Agent → Admin | agent_name, hostname, schema_version |
-| register_ack | Admin → Agent | accepted: boolean |
-| metrics | Agent → Admin | Toàn bộ SystemMetricsSnapshot.to_dict() |
-| heartbeat | Agent → Admin | {} |
-| heartbeat_ack | Admin → Agent | {} |
-| disconnect | Agent → Admin | {} |
-| error | Admin → Agent | code, message |
+| register | Agent → Admin | Đăng ký Agent |
+| register_ack | Admin → Agent | Phản hồi đăng ký |
+| metrics | Agent → Admin | Truyền System Metrics Snapshot |
+| heartbeat | Agent → Admin | Kiểm tra trạng thái kết nối |
+| heartbeat_ack | Admin → Agent | Xác nhận heartbeat |
+| disconnect | Agent → Admin | Thông báo ngắt kết nối chủ động |
+| error | Admin → Agent | Thông báo lỗi giao thức |
 
-Reject type lạ, thiếu field, sai type (bao gồm bool thay int), version khác 1,
-ID rỗng, timestamp không UTC, JSON không phải object, malformed JSON, invalid UTF-8,
-NaN/Infinity và số mũ overflow. Schema metrics kiểm tra đệ quy theo annotations
-của dataclasses hiện có; giữ các trường nullable. Không thay đổi công thức metrics.
+---
 
-## 9. Registration
+## 7. Length-Prefixed Framing
 
-Admin tải các ID enabled từ `config/hosts.toml`. Connection phải register trước;
-Agent chờ accepted ACK đúng ID mới gửi metrics. Lock bảo vệ check-and-insert
-sessions; duplicate ID mới bị từ chối. Cleanup chỉ xóa entry nếu socket vẫn là
-chủ sở hữu entry đó. ID unknown nhận accepted=false. Protocol/schema sai nhận
-error khi gửi phản hồi còn khả thi. Sau disconnect/timeout, ID có thể đăng ký lại.
+TCP là byte-stream protocol, không đảm bảo ranh giới giữa các message.
 
-## 10. Metrics transmission
+Phase 03 sử dụng Length-Prefixed Framing để phân tách message trong TCP stream.
 
-Payload chứa system, CPU, RAM/swap, disk, network, full process list, top CPU/RAM,
-collection_errors. Không summary-only, delta, compression hoặc backlog replay.
-Envelope ID, snapshot ID và registered ID phải khớp. Callback `on_metrics` nhận
-envelope đã validate, chạy trên session thread; người dùng callback phải trả về
-nhanh, không blocking vô hạn. Callback exception chỉ kết thúc session liên quan.
+```text
++----------------------+-------------------------+
+| Payload Length       | JSON Payload            |
+| 4 bytes              | N bytes                 |
++----------------------+-------------------------+
+```
 
-## 11. Heartbeat và timeout
+Header:
 
-Mặc định heartbeat 3s, heartbeat timeout 10s, connect timeout 5s, registration
-5s, socket send timeout 1s. Admin deadline chỉ được gia hạn bởi heartbeat hợp lệ;
-metrics không gia hạn deadline. Client theo dõi ACK bằng monotonic riêng, không
-dùng clock của máy từ xa. Partial frame không vô hiệu hóa deadline. Một send quá
-chậm hết io_timeout sẽ làm connection đóng và reconnect.
+- Kích thước 4 bytes.
+- Unsigned integer.
+- Big-endian byte order.
+- Biểu diễn số byte của JSON payload sau khi UTF-8 encoding.
+- Không bao gồm kích thước header.
 
-## 12. Automatic reconnection
+Sử dụng:
 
-Mỗi attempt tạo socket mới, register lại. Chờ Event 5s giữa các attempts để có
-thể dừng ngay trong reconnect delay. Refused, reset, broken pipe, EOF, timeout và
-ACK lỗi dẫn đến cleanup/retry. Latest snapshot thay thế snapshot cũ trong khi
-mất kết nối; không reset Collector.
+```python
+struct.pack("!I", payload_length)
+struct.unpack("!I", header)
+```
 
-## 13. Lifecycle
+Giới hạn mặc định:
 
-DISCONNECTED → CONNECTING → REGISTERING → CONNECTED → DISCONNECTED.
-Khi stop: STOPPING → cleanup → STOPPED. `TCPClient` dùng một vòng đời start/stop;
-tạo instance mới nếu cần chạy lại client. `TCPServer.start(port=0)` hỗ trợ ephemeral
-port cho test, trong khi cấu hình vận hành yêu cầu port 1–65535.
+```text
+Maximum payload size = 16 MiB
+                     = 16,777,216 bytes
+```
 
-## 14. Collector integration
+Các cơ chế đã triển khai:
 
-CLI chạy collector.run(client.submit, stop_event). Callback submit chỉ thay một
-reference dưới lock. Tối đa một pending snapshot và một snapshot đang encode/send;
-không tạo thread mỗi snapshot. Counters collected/sent/dropped hỗ trợ validation;
-chúng là diagnostics của transport, không phải Metrics Store.
+- Xử lý partial header.
+- Xử lý partial payload.
+- Xử lý nhiều frame liên tiếp.
+- Sử dụng sendall() để xử lý partial writes.
+- recv_exact() đọc dữ liệu theo chunk tối đa 64 KiB.
+- Kiểm tra kích thước trước khi đọc payload.
+- Phát hiện EOF.
+- Absolute deadline cho toàn bộ frame.
+- Đóng connection khi timeout giữa frame.
+- Không tiếp tục parse stream đã mất đồng bộ.
+- Không tạo unbounded buffer.
+- Từ chối frame rỗng hoặc vượt quá giới hạn.
 
-## 15. Configuration
+---
 
-Giữ các section hiện có. Agent thêm heartbeat_timeout=10; Admin `[monitor]` thêm
-registration_timeout=5, io_timeout=1, max_message_size=16777216. Các key network
-khác có defaults trong ConnectionConfig. Admin `[server]` giữ max_connections=32,
-backlog=32. `[monitor].history_size`, `[tui]` được giữ nhưng chưa dùng.
+## 8. Agent Registration
 
-Agent network mode tải `[server]` và `[connection]`; standalone không phụ thuộc
-network config. Port/size/connection counts là số nguyên dương; interval/timeout
-hữu hạn dương; heartbeat timeout Agent lớn hơn interval. Host và ID không rỗng.
-Network client hiện hỗ trợ **địa chỉ IPv4 dạng số**; không dùng hostname/DNS nhằm
-tránh DNS resolution blocking không thể hủy bằng timeout socket. Điền IPv4 Admin
-thay `<ADMIN_IP>` trước khi chạy. Không hardcode IP máy thật trong repository.
+Agent phải đăng ký thành công trước khi được phép gửi metrics hoặc heartbeat.
 
-## 16. CLI usage
+### Registration Message
+
+```json
+{
+  "protocol_version": 1,
+  "type": "register",
+  "agent_id": "server-01",
+  "timestamp": "2026-12-06T10:00:00Z",
+  "payload": {
+    "agent_name": "Ubuntu Server 01",
+    "hostname": "ubuntu-server",
+    "schema_version": 1
+  }
+}
+```
+
+### Registration Acknowledgement
+
+```json
+{
+  "protocol_version": 1,
+  "type": "register_ack",
+  "agent_id": "server-01",
+  "timestamp": "2026-12-06T10:00:00Z",
+  "payload": {
+    "accepted": true
+  }
+}
+```
+
+### Quy trình đăng ký
+
+```text
+TCP Connection
+       |
+       v
+Send Registration
+       |
+       v
+Validate Protocol
+       |
+       v
+Validate Agent ID
+       |
+       v
+Check Allowlist
+       |
+       v
+Check Duplicate Session
+       |
+       v
+Registration ACK
+       |
+       v
+Start Metrics Transmission
+```
+
+Admin tải danh sách Agent ID được bật từ `config/hosts.toml`.
+
+Các cơ chế đã triển khai:
+
+- Agent ID validation.
+- Agent allowlist.
+- Registration timeout.
+- Registration acknowledgement.
+- Duplicate Agent ID detection.
+- Protocol version validation.
+- Snapshot schema version validation.
+- ID consistency trên toàn bộ connection.
+- Thread-safe registration.
+- Socket ownership validation khi cleanup.
+
+Connection mới sử dụng Agent ID đang hoạt động sẽ bị từ chối.
+
+Sau khi connection cũ đóng hoặc timeout, Agent có thể đăng ký lại.
+
+Allowlist chỉ có chức năng xác minh Agent ID được phép kết nối, không phải cơ chế authentication bảo mật.
+
+---
+
+## 9. System Metrics Transmission
+
+Agent gửi toàn bộ SystemMetricsSnapshot từ Phase 02.
+
+```text
+SystemMetricsSnapshot
+├── schema_version = 1
+├── agent_id
+├── agent_name
+├── timestamp
+├── system
+├── cpu
+├── memory
+│   ├── ram
+│   └── swap
+├── disk
+│   ├── partitions
+│   ├── io
+│   └── devices
+├── network
+│   ├── interfaces
+│   ├── totals
+│   └── primary_interface
+├── processes
+│   ├── items
+│   ├── process statistics
+│   ├── top_cpu
+│   └── top_memory
+└── collection_errors
+```
+
+Snapshot được chuyển thành dictionary bằng interface hiện có:
+
+```python
+snapshot.to_dict()
+```
+
+Sau đó được đóng gói trong payload của metrics message.
+
+Yêu cầu được bảo toàn:
+
+- Schema version 1.
+- Full process list.
+- CPU, RAM, Disk và Network metrics.
+- Collection errors.
+- Các trường nullable.
+- Công thức thu thập metrics.
+- Baseline management.
+- Collection interval mặc định 1 giây.
+
+Admin kiểm tra cấu trúc payload theo annotations của dataclasses hiện có.
+
+Agent ID trong envelope, snapshot và registered connection phải nhất quán.
+
+Không sử dụng compression, delta encoding hoặc summary-only metrics.
+
+---
+
+## 10. Collector Integration và Snapshot Buffer
+
+SystemMetricsCollector được giữ nguyên và tích hợp với TCP Client thông qua callback.
+
+```text
+SystemMetricsCollector
+          |
+          v
+SystemMetricsSnapshot
+          |
+          v
+client.submit(snapshot)
+          |
+          v
+Latest Snapshot Buffer
+          |
+          v
+TCP Client Worker
+          |
+          v
+Admin TCP Server
+```
+
+CLI sử dụng interface:
+
+```python
+collector.run(client.submit, stop_event)
+```
+
+Latest Snapshot Buffer chỉ giữ snapshot mới nhất đang chờ gửi.
+
+Tối đa tồn tại một pending snapshot và một snapshot đang được encode hoặc gửi.
+
+Khi network bị gián đoạn:
+
+- Collector tiếp tục thu thập thông số.
+- Không reset baseline.
+- Snapshot mới thay thế snapshot cũ đang chờ.
+- Không tạo backlog vô hạn.
+- Không gửi lại toàn bộ lịch sử sau reconnect.
+- Ưu tiên dữ liệu mới nhất.
+
+Cơ chế này giúp duy trì tính thời gian thực và giới hạn mức sử dụng bộ nhớ.
+
+Client cung cấp diagnostics:
+
+- Snapshots collected.
+- Snapshots sent.
+- Snapshots dropped.
+- Connection attempts.
+- Reconnection attempts.
+- Heartbeat counters.
+
+Các thông số trên phục vụ transport validation, chưa phải Metrics Store của Phase 04.
+
+---
+
+## 11. TCP Client
+
+TCP Client được triển khai tại:
+
+```text
+src/network_monitor/agent/client.py
+```
+
+Chức năng:
+
+- Chủ động kết nối đến Admin.
+- Registration và registration acknowledgement.
+- Truyền System Metrics Snapshot.
+- Gửi heartbeat.
+- Nhận heartbeat acknowledgement.
+- Phát hiện connection loss.
+- Automatic reconnect.
+- Latest snapshot buffering.
+- Socket cleanup.
+- Graceful shutdown.
+
+Client sử dụng một network worker gửi dữ liệu và một receiver worker nhận ACK trong connection đã đăng ký.
+
+Mỗi socket chỉ có một writer để tránh frame interleaving.
+
+Client không tạo thread mới cho mỗi snapshot hoặc heartbeat.
+
+Client hiện hỗ trợ địa chỉ IPv4 dạng số, chưa hỗ trợ hostname, DNS hoặc IPv6.
+
+---
+
+## 12. TCP Server
+
+TCP Server được triển khai tại:
+
+```text
+src/network_monitor/admin/server.py
+```
+
+Địa chỉ mặc định:
+
+```text
+0.0.0.0:9000
+```
+
+Chức năng:
+
+- Bind và listen TCP socket.
+- Accept connection.
+- Quản lý connection ở tầng transport.
+- Registration validation.
+- Agent allowlist.
+- Duplicate Agent ID detection.
+- Receive và decode message.
+- Full snapshot validation.
+- Heartbeat acknowledgement.
+- Connection timeout detection.
+- Protocol error isolation.
+- Graceful shutdown.
+
+Server sử dụng accept thread và bounded thread-per-connection.
+
+Giới hạn mặc định:
+
+| Configuration | Value |
+|---|---:|
+| Maximum connections | 32 |
+| Listen backlog | 32 |
+| Maximum message size | 16 MiB |
+
+Giới hạn 32 connections là cấu hình transport mặc định, không phải kết quả benchmark với 32 Agent.
+
+Đã kiểm thử hai Agent kết nối đồng thời bằng TCP thật trong integration tests.
+
+Server cung cấp interface:
+
+```python
+TCPServer(config, allowed_ids, on_metrics)
+```
+
+Callback:
+
+```python
+on_metrics(envelope)
+```
+
+Callback nhận metrics envelope đã được xác minh.
+
+Callback chạy trên session thread và cần hoàn thành nhanh, không thực hiện blocking operation kéo dài.
+
+Đây là điểm tích hợp chính cho Multi-Agent System ở Phase 04.
+
+---
+
+## 13. Heartbeat và Timeout
+
+Heartbeat hoạt động độc lập với metrics transmission.
+
+| Configuration | Default |
+|---|---:|
+| Collection interval | 1 giây |
+| Heartbeat interval | 3 giây |
+| Heartbeat timeout | 10 giây |
+| Connect timeout | 5 giây |
+| Registration timeout | 5 giây |
+| Reconnect interval | 5 giây |
+| Socket I/O timeout phía Admin | 1 giây |
+
+Quy trình:
+
+```text
+Agent                  Admin
+  |                      |
+  |------ heartbeat ---->|
+  |                      |
+  |<--- heartbeat_ack ---|
+  |                      |
+  |------ metrics ------>|
+  |                      |
+```
+
+Admin cập nhật heartbeat deadline khi nhận heartbeat hợp lệ.
+
+Metrics message không thay thế heartbeat và không gia hạn heartbeat deadline.
+
+Client theo dõi thời điểm nhận heartbeat acknowledgement.
+
+Timeout và scheduling sử dụng `time.monotonic()` thay vì timestamp của máy từ xa.
+
+Khi vượt quá timeout, connection được đóng và Agent thực hiện reconnect.
+
+---
+
+## 14. Automatic Reconnection và Connection Lifecycle
+
+Connection lifecycle:
+
+```text
+DISCONNECTED
+      |
+      v
+CONNECTING
+      |
+      v
+REGISTERING
+      |
+      v
+CONNECTED
+      |
+      | Connection lost
+      |
+      v
+DISCONNECTED
+```
+
+Khi dừng chương trình:
+
+```text
+STOPPING
+    |
+    v
+Socket Cleanup
+    |
+    v
+STOPPED
+```
+
+Các trường hợp đã xử lý:
+
+- Admin chưa khởi động.
+- Connection refused.
+- Connection reset.
+- Broken pipe.
+- Unexpected EOF.
+- Socket timeout.
+- Registration failure.
+- Heartbeat timeout.
+- Admin shutdown.
+- Admin restart.
+
+Mỗi lần reconnect:
+
+1. Giải phóng socket cũ.
+2. Chờ reconnect interval.
+3. Tạo socket mới.
+4. Thiết lập TCP connection.
+5. Đăng ký lại Agent ID.
+6. Chờ registration acknowledgement.
+7. Khôi phục metrics transmission.
+
+Reconnect delay sử dụng threading.Event để có thể dừng ngay khi nhận shutdown request.
+
+Không reset Collector hoặc baseline khi reconnect.
+
+---
+
+## 15. Cấu hình hệ thống
+
+### config/agent.toml
+
+```toml
+[agent]
+id = "server-01"
+name = "Ubuntu Server 01"
+
+[server]
+host = "<ADMIN_IP>"
+port = 9000
+
+[collector]
+interval = 1.0
+
+[connection]
+heartbeat_interval = 3.0
+heartbeat_timeout = 10.0
+reconnect_interval = 5.0
+connect_timeout = 5.0
+
+[logging]
+level = "INFO"
+file = "logs/agent.log"
+```
+
+Agent thứ hai sử dụng:
+
+```toml
+[agent]
+id = "server-02"
+name = "Ubuntu Server 02"
+```
+
+Các cấu hình network còn lại tương tự Agent 01.
+
+`<ADMIN_IP>` phải được thay bằng địa chỉ IPv4 thực tế của máy Admin mà máy ảo có thể truy cập.
+
+### config/admin.toml
+
+Các thông số chính được sử dụng:
+
+| Section | Configuration | Default |
+|---|---|---|
+| server | Bind address | 0.0.0.0 |
+| server | Port | 9000 |
+| server | max_connections | 32 |
+| server | backlog | 32 |
+| monitor | Heartbeat timeout | 10.0 |
+| monitor | registration_timeout | 5.0 |
+| monitor | io_timeout | 1.0 |
+| monitor | max_message_size | 16777216 |
+| logging | Level | INFO |
+| logging | Log file | logs/admin.log |
+
+Các cấu hình `monitor.history_size` và `[tui]` được giữ nguyên nhưng chưa sử dụng trong Phase 03.
+
+### config/hosts.toml
+
+Sử dụng danh sách Agent ID đã đăng ký từ Phase 01.
+
+Các Agent dự kiến:
+
+| Agent ID | Agent Name |
+|---|---|
+| server-01 | Ubuntu Server 01 |
+| server-02 | Ubuntu Server 02 |
+
+Chỉ những Agent được bật trong cấu hình mới thuộc allowlist.
+
+Không sử dụng IP hoặc MAC address để phân biệt Agent.
+
+---
+
+## 16. Error Handling và Graceful Shutdown
+
+ProtocolError hỗ trợ các nhóm lỗi:
+
+- invalid_message
+- unsupported_protocol
+- unsupported_schema
+- invalid_json
+- invalid_frame
+- message_too_large
+- registration_required
+- unexpected_message
+
+Các lỗi transport được xử lý thông qua EOFError, OSError và TimeoutError.
+
+Connection gửi dữ liệu không hợp lệ sẽ bị đóng nếu cần thiết.
+
+Không làm dừng toàn bộ Admin Server khi một connection gặp lỗi.
+
+Không ghi toàn bộ malformed payload vào log.
+
+Không sử dụng pickle, eval hoặc thực thi dữ liệu nhận được từ network.
+
+### Graceful Shutdown
+
+Admin và Agent hỗ trợ:
+
+- SIGINT.
+- SIGTERM.
+- Ctrl+C.
+
+Signal handler chỉ đặt shutdown flag, không thực hiện blocking operation hoặc lock phức tạp.
+
+Agent:
+
+- Dừng Collector.
+- Dừng reconnect loop.
+- Dừng heartbeat.
+- Gửi disconnect theo best-effort.
+- Đóng pending và active sockets.
+- Join network workers.
+
+Admin:
+
+- Dừng accept loop.
+- Đóng listening socket.
+- Đóng active session sockets.
+- Join connection workers.
+- Giải phóng trạng thái connection.
+
+Không sử dụng daemon threads để che giấu resource leaks.
+
+---
+
+## 17. Môi trường triển khai
+
+Kiến trúc triển khai được thống nhất từ Phase 01:
+
+| Machine | Operating System | Role |
+|---|---|---|
+| Máy thật | Linux | Admin Monitor |
+| VM 01 | Ubuntu Server | Monitoring Agent — server-01 |
+| VM 02 | Ubuntu Server | Monitoring Agent — server-02 |
+
+Cấu hình network:
+
+- NAT mặc định.
+- DHCP mặc định.
+- Không sử dụng IP tĩnh.
+- Không sử dụng Bridged Adapter.
+- Không sử dụng Host-only Adapter.
+- Không sử dụng Port Forwarding.
+- Không yêu cầu Agent giao tiếp trực tiếp với nhau.
+
+Hai máy ảo có thể cùng mang địa chỉ IP 10.0.2.15 nếu sử dụng các mạng NAT riêng biệt.
+
+Agent ID là định danh duy nhất của từng máy.
+
+Admin lắng nghe tại 0.0.0.0:9000.
+
+Agent sử dụng địa chỉ IPv4 thực tế có thể truy cập của máy Admin, không sử dụng 0.0.0.0 làm địa chỉ đích.
+
+Kết nối TCP từ máy ảo đến máy thật đã được kiểm chứng thành công mà không cần thay đổi NAT hoặc DHCP.
+
+---
+
+## 18. Hướng dẫn chạy hệ thống
+
+### Cài đặt uv trên Ubuntu Server
+
+Nếu máy chưa có uv:
 
 ```bash
-uv sync --locked
-uv run python -m network_monitor.admin --config config/admin.toml --hosts config/hosts.toml
-uv run python -m network_monitor.agent --config config/agent.toml --connect
-uv run python -m network_monitor.agent --config config/agent.toml
-uv run python -m network_monitor.agent --config config/agent.toml --once
-uv run python -m network_monitor.agent --config config/agent.toml --once --json
-uv run python -m network_monitor.agent --config config/agent.toml --json
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+export PATH="$HOME/.local/bin:$PATH"
+
+uv python install 3.12
 ```
 
-`--connect` kết hợp `--once` hoặc `--json` bị argparse reject (exit 2). Không kết nối
-mạng trong standalone. INFO ghi listen/connect/register/disconnect/retry/shutdown;
-DEBUG ghi snapshot ID/timestamp và heartbeat. Không in process list mỗi giây.
+### Cài đặt dependencies
 
-## 17. Error handling
+Thực hiện trên Admin và các Agent:
 
-ProtocolError có code (`invalid_message`, `unsupported_protocol`,
-`unsupported_schema`, `invalid_json`, `invalid_frame`, `message_too_large`,
-`registration_required`, `unexpected_message`). EOFError/OSError/TimeoutError
-phân biệt lỗi transport. Không log raw malformed payload. Không pickle/eval.
-Error response best-effort và connection đóng; connection khác tiếp tục hoạt động.
+```bash
+cd ~/NetworkMonitor
 
-## 18. Graceful shutdown
+uv sync --locked
+```
 
-SIGINT/SIGTERM handler chỉ gán boolean, không lock/join/send. Luồng chính dừng
-Collector rồi client; sender gửi disconnect best-effort, đóng socket để đánh thức
-receiver, join có giới hạn. Stop khi registering/connecting đóng pending socket.
-Admin ngừng accept, đóng listener và toàn bộ session sockets, join workers.
-Không daemon threads để che giấu leak. Callback của Phase 04 phải tuân thủ hợp
-đồng nonblocking; Python không thể cưỡng chế kết thúc callback người dùng bị treo.
+### Khởi động Admin
 
-## 19. Testing results
+Trên máy thật:
 
-Baseline trước chỉnh sửa: **124 passed**, Python 3.12.16. Không xóa regression test.
-Kết quả cuối: **220 passed, 0 failed, 0 skipped** (124 regression + 96 tests mới).
-Coverage statements: **99,57% (1163/1168)**; protocol 99,21%, server 100%, client
-98,51%. Ruff check và format check pass (45 files); git diff --check pass.
-`uv sync --locked` thành công, lockfile không thay đổi.
+```bash
+uv run python -m network_monitor.admin \
+    --config config/admin.toml \
+    --hosts config/hosts.toml
+```
 
-Integration suite gồm 42 tests; **5/5 lần lặp pass (210 lượt test)**, mỗi lần khoảng
-14–16 giây. Không có test skipped hoặc thread warning trong các lần chạy này.
+### Kiểm tra listening socket
+
+```bash
+ss -ltnp 'sport = :9000'
+```
+
+### Xác định địa chỉ IPv4 của Admin
+
+```bash
+ip -4 addr
+
+ip route
+```
+
+### Kiểm tra TCP connectivity từ máy ảo
+
+```bash
+nc -vz <ADMIN_IP> 9000
+```
+
+Thay `<ADMIN_IP>` bằng địa chỉ IPv4 thực tế trước khi thực hiện lệnh.
+
+Lệnh nc chỉ kiểm tra kết nối TCP, không thực hiện Agent Registration. Admin có thể ghi nhận connection đóng với Agent ID bằng None. Đây không phải lỗi Collector hoặc registration của Agent thật.
+
+### Khởi động Agent Network Mode
+
+Trên mỗi máy ảo:
+
+```bash
+uv run python -m network_monitor.agent \
+    --config config/agent.toml \
+    --connect
+```
+
+### Standalone Mode
+
+Các lệnh Phase 02 tiếp tục hoạt động:
+
+```bash
+uv run python -m network_monitor.agent \
+    --config config/agent.toml
+```
+
+```bash
+uv run python -m network_monitor.agent \
+    --config config/agent.toml \
+    --once
+```
+
+```bash
+uv run python -m network_monitor.agent \
+    --config config/agent.toml \
+    --once --json
+```
+
+```bash
+uv run python -m network_monitor.agent \
+    --config config/agent.toml \
+    --json
+```
+
+Flag `--connect` không được kết hợp với `--once` hoặc `--json`.
+
+### Logging
+
+Admin:
+
+```bash
+tail -f logs/admin.log
+```
+
+Agent:
+
+```bash
+tail -f logs/agent.log
+```
+
+INFO logging hiển thị:
+
+- Server startup.
+- Agent connected.
+- Agent registered.
+- Agent disconnected.
+- Reconnect.
+- Shutdown.
+
+Để kiểm tra snapshot và heartbeat, sửa `config/admin.toml`:
+
+```toml
+[logging]
+level = "DEBUG"
+file = "logs/admin.log"
+```
+
+Sau đó khởi động lại Admin.
+
+DEBUG logging cho phép theo dõi message reception, Agent ID, snapshot timestamp và heartbeat mà không cần hiển thị toàn bộ thông số CPU, RAM, Disk hoặc Process List.
+
+Nhấn Ctrl+C để dừng chương trình an toàn.
+
+---
+
+## 19. Testing & Validation
+
+Codex đã thực hiện kiểm thử, phát hiện lỗi, sửa mã nguồn và chạy lại toàn bộ test suite trên máy Linux phát triển.
+
+### Kết quả kiểm thử
+
+| Test Category | Total | Passed | Failed |
+|---|---:|---:|---:|
+| Phase 01–02 Regression Tests | 124 | 124 | 0 |
+| Phase 03 New Tests | 96 | 96 | 0 |
+| Tổng | 220 | 220 | 0 |
+
+Không có test bị skip.
+
+### Code Coverage
+
+| Module | Coverage |
+|---|---:|
+| Overall | 99,57% |
+| Protocol | 99,21% |
+| TCP Server | 100% |
+| TCP Client | 98,51% |
+
+Statements covered: 1163/1168.
+
+### Code Quality
+
+| Hạng mục | Kết quả |
+|---|---|
+| Ruff check | Passed |
+| Ruff format check | Passed |
+| Git diff check | Passed |
+| uv sync --locked | Passed |
+| Files format checked | 45 |
+| Repeated Integration Testing | 5/5 Passed |
+| Integration Tests mỗi lượt | 42 |
+| Tổng lượt integration tests chạy lặp | 210 |
+
+### Các trường hợp đã kiểm thử
+
+Protocol:
+
+- Encoding và decoding.
+- JSON UTF-8.
+- Partial header và partial payload.
+- Multiple frames.
+- Invalid message.
+- Invalid schema.
+- Oversized payload.
+- Invalid UTF-8.
+- Malformed JSON.
+- NaN, Infinity và numeric overflow.
+- Unexpected EOF.
+- Frame timeout.
+
+TCP Client:
+
+- Connection establishment.
+- Connection refused.
+- Registration success và failure.
+- Heartbeat acknowledgement.
+- Heartbeat timeout.
+- Automatic reconnection.
+- Admin restart recovery.
+- Offline collection.
+- Bounded snapshot buffer.
+- Shutdown trong lúc connecting hoặc registering.
+
+TCP Server:
+
+- Server startup.
+- Agent registration.
+- Duplicate Agent ID.
+- Unknown Agent ID.
+- Invalid metrics.
+- Connection limit.
+- Registration timeout.
+- Heartbeat timeout.
+- Callback failure.
+- Malformed client isolation.
+- Multiple simultaneous connections.
+
+Integration:
+
+- Real TCP loopback connections.
+- Hai Collector gửi metrics đồng thời.
+- Dừng một Agent không ảnh hưởng Agent còn lại.
+- Agent hoạt động khi Admin offline.
+- Admin restart và connection recovery.
+- SIGINT/SIGTERM bằng subprocess thật.
+- Graceful shutdown khi đang có partial frame hoặc pending connection.
+
+### Lệnh kiểm thử
 
 ```bash
 uv run pytest
-uv run pytest --cov=network_monitor --cov-report=term-missing
-uv run pytest tests/test_protocol.py tests/test_network_config_cli.py
+```
+
+```bash
+uv run pytest --cov=network_monitor \
+    --cov-report=term-missing
+```
+
+```bash
 uv run pytest tests/integration
+```
+
+```bash
+uv run pytest \
+    tests/test_protocol.py \
+    tests/test_network_config_cli.py
+```
+
+```bash
 uv run ruff check .
+
 uv run ruff format --check .
+
 git diff --check
 ```
 
-Các scenario thật: offline collection/recovery, restart, hai collector cùng gửi,
-dừng một client, malformed client isolation, heartbeat timeout, registration timeout,
-partial reads, duplicate cleanup, bounded buffer, callback failure, connection limit.
-Broken pipe/reset khi send được failure-inject; integration vẫn dùng real sockets.
-SIGINT/SIGTERM được gửi tới subprocess thật, gồm chờ registration/partial ACK,
-offline reconnect delay, connected và Admin có nhiều pending connections.
+---
 
-## 20. Runtime and performance
+## 20. Các lỗi đã phát hiện và khắc phục
 
-```bash
-uv run python scripts/validate_phase03.py --seconds 300
+| ID | Vấn đề | Giải pháp |
+|---|---|---|
+| 01 | Timeout giữa frame có thể làm mất đồng bộ TCP stream | Sử dụng absolute deadline cho toàn bộ frame và đóng connection lỗi |
+| 02 | Cleanup connection cũ có thể xóa session mới cùng Agent ID | Kiểm tra socket ownership dưới lock |
+| 03 | Shutdown có thể bị chậm khi chờ partial registration ACK | Đóng pending socket để giải phóng thao tác chờ |
+| 04 | JSON exponent overflow có thể tạo Infinity | Kiểm tra numeric value hữu hạn trong JSON decoder |
+| 05 | Metrics payload có thể chứa sai kiểu dữ liệu ở các trường lồng nhau | Validate đệ quy dựa trên dataclass schema |
+| 06 | DNS resolution có thể blocking ngoài socket timeout | Giới hạn endpoint là IPv4 dạng số và sử dụng nonblocking connect có deadline |
+| 07 | Sandbox hạn chế socket và uv cache trong quá trình testing | Thực hiện validation với quyền phù hợp, không skip tests |
+
+Các lỗi kỹ thuật đã được sửa và bổ sung regression tests tương ứng.
+
+Không thay đổi công thức Collector hoặc snapshot schema để khắc phục các lỗi network.
+
+---
+
+## 21. Runtime & Performance
+
+Runtime validation script:
+
+```text
+scripts/validate_phase03.py
 ```
 
-Script in JSON ra stdout, không tạo benchmark JSON trong docs. Dùng collector thật,
-TCP loopback, interval 1s, một Agent và Admin trong cùng process (thread riêng).
-Giữa bài chạy dừng Admin 2s rồi khởi động lại cùng port. RSS/CPU/thread là tổng của
-harness + collector + hai đầu transport, **không phải overhead riêng network**.
-Throughput là bytes application gửi gồm frame/control, không gồm TCP/IP overhead.
-Interval trung bình có bao gồm khoảng gián đoạn restart. Connect/registration time
-là connection thành công cuối. Collection errors tính số entries, có thể có lỗi
-process biến mất hoặc quyền truy cập do psutil ghi nhận.
+Thực hiện:
 
-Không so sánh trực tiếp với Phase 02: workload, process count, harness/threading và
-điều kiện chạy khác. Kết quả Phase 02 là lịch sử, không dùng thay cho số đo Phase 03.
+```bash
+uv run python scripts/validate_phase03.py \
+    --seconds 300
+```
 
-### Kết quả đo thực tế (bản mã cuối)
+Benchmark sử dụng:
 
-| Metric | Giá trị |
+- SystemMetricsCollector thật.
+- Một Monitoring Agent.
+- Một Admin TCP Server.
+- Real TCP loopback connection.
+- Collection interval 1 giây.
+- Runtime khoảng 5 phút.
+- Admin được dừng trong 2 giây và khởi động lại trong quá trình kiểm thử.
+
+### Kết quả benchmark
+
+| Chỉ số | Kết quả |
 |---|---:|
-| duration_seconds | 300.020997 |
-| connection_seconds_last | 0.000086 |
-| registration_seconds_last | 0.000751 |
-| collected | 299 |
-| sent | 295 |
-| received | 295 |
-| dropped | 4 |
-| average_received_interval_seconds_including_restart | 1.013609 |
-| average_json_payload_bytes | 84393.586441 |
-| outbound_application_bytes_per_second | 83029.118697 |
-| heartbeats_sent | 99 |
-| heartbeats_received | 99 |
-| heartbeat_acknowledgements | 99 |
-| connection_attempts | 2 |
-| reconnection_attempts | 1 |
-| recovery_seconds | 3.083851 |
-| protocol_errors | 0 |
-| collection_errors | 1 |
-| combined_cpu_percent_one_core | 20.293192 |
-| combined_rss_mib_min | 21.960938 |
-| combined_rss_mib_max | 25.593750 |
-| threads_min | 4 |
-| threads_max | 6 |
-| shutdown_seconds | 0.079649 |
+| Runtime | 300,020997 giây |
+| Connection time cuối | 0,086 ms |
+| Registration time cuối | 0,751 ms |
+| Snapshots collected | 299 |
+| Snapshots sent | 295 |
+| Snapshots received | 295 |
+| Snapshots dropped | 4 |
+| Average received interval | 1,013609 giây |
+| Average JSON payload size | 84.393,59 bytes |
+| Application throughput | 83.029,12 bytes/s |
+| Heartbeats sent | 99 |
+| Heartbeats received | 99 |
+| Heartbeat acknowledgements | 99 |
+| Connection attempts | 2 |
+| Reconnection attempts | 1 |
+| Recovery time | 3,083851 giây |
+| Protocol errors | 0 |
+| Collection error entries | 1 |
+| Combined CPU usage | 20,29% của một logical CPU |
+| Combined RAM minimum | 21,96 MiB |
+| Combined RAM maximum | 25,59 MiB |
+| Minimum threads | 4 |
+| Maximum threads | 6 |
+| Shutdown duration | 79,65 ms |
 
-Một entry collection_errors là `process.exited` (2 process kết thúc trong lúc
-sampling), không phải lỗi TCP. 4 snapshot bị bỏ do latest buffer thay thế trong
-khoảng Admin restart. 295 sent = 295 received trong bài đo này. Thread count
-trở về sau cleanup được kiểm tra bằng assertions của harness. Bài đo chạy trên
-máy phát triển có workload kiểm thử khác, không phải benchmark môi trường cô lập.
+Kết quả:
 
-## 21. Lỗi phát hiện và khắc phục
+- Toàn bộ 295 snapshot được gửi đều được Admin nhận trong bài benchmark.
+- Bốn snapshot bị thay thế trong thời gian Admin gián đoạn.
+- Không phát sinh protocol error.
+- Toàn bộ 99 heartbeat được nhận và phản hồi.
+- Agent tự động reconnect thành công.
+- Graceful shutdown hoàn thành trong khoảng 80 ms.
+- Thread count trở về trạng thái phù hợp sau cleanup.
 
-- Sandbox chặn socket/cache uv: chạy validation được cấp quyền ngoài sandbox;
-  không skip tests để che lỗi môi trường.
-- Timeout giữa frame có nguy cơ lệch framing: dùng deadline toàn frame và đóng
-  connection khi timeout; tests partial header/body + EOF.
-- Duplicate cleanup có thể xóa session mới: đối chiếu socket ownership dưới lock;
-  test reject duplicate, đóng cũ rồi register lại.
-- Registration chờ frame dở có thể chậm shutdown: stop đóng pending socket;
-  test partial ACK với registration_timeout=30s vẫn dừng dưới 1s.
-- Numeric JSON overflow (`1e999`) vẫn được decoder Python chuyển thành infinity:
-  parse_float kiểm tra hữu hạn, ngoài parse_constant; regression codec.
-- Payload metrics cần kiểm tra cả type sâu trong dataclass: validation theo schema
-  hiện có, không sửa model hoặc bỏ full process list.
-- DNS hệ thống có thể bỏ qua connect timeout: giới hạn endpoint client là IPv4 số,
-  nonblocking connect và poll có deadline. Không hứa hỗ trợ hostname/IPv6.
+Một collection error entry thuộc trường hợp `process.exited`, xảy ra khi process kết thúc trong quá trình sampling, không phải lỗi TCP.
 
-## 22. Known limitations
+CPU, RAM và thread count là số liệu tổng hợp của benchmark harness, Collector và cả hai đầu transport.
 
-Không TLS, authentication, authorization mật mã, compression, disk buffering,
-remote commands hay history. Allowlist ID **không phải authentication**; client bất
-kỳ biết ID có thể giả mạo. Không triển khai trực tiếp trên Internet. Full snapshots
-có command/process/user/network information: chỉ dùng mạng tin cậy.
+Không sử dụng các số liệu này để kết luận network overhead riêng biệt.
 
-Thread-per-connection có giới hạn mặc định 32; max payload nhân với số connection
-là chi phí bộ nhớ đáng lưu ý. Max message size configurable, không nên tăng tùy ý.
-Một sender tuần tự ưu tiên heartbeat trước snapshot; send bị timeout sẽ reconnect,
-không bảo đảm vận chuyển frame 16MiB qua đường truyền quá chậm trong io_timeout=1s.
-Không có ACK cho metrics; sent nghĩa sendall thành công, không đảm bảo Admin callback
-đã xử lý. Không đảm bảo exactly-once hoặc lịch sử liên tục khi mất mạng.
+Không so sánh trực tiếp với benchmark Phase 02 vì điều kiện đo và workload khác nhau.
 
-Tests loopback không thay thế kiểm thử NAT/firewall/VM, mạng chậm dài hạn hoặc
-soak test nhiều giờ/ngày. API stats/state phục vụ diagnostics; Phase 04 cần API
-snapshot trạng thái có đồng bộ nếu xây giao diện trên chúng.
+Benchmark chỉ in JSON ra stdout, không tạo tài liệu runtime JSON riêng trong `docs/`.
 
-## 23. Hướng dẫn máy thật và hai Ubuntu VM
+---
 
-### Admin Linux
+## 22. Virtual Machine Verification
 
-1. Cập nhật source, vào repository và chạy `uv sync --locked`.
-2. Chạy `ip -4 addr` và `ip route`; xác định IPv4 của máy Admin mà VM route tới
-   được. `0.0.0.0` là bind trên mọi IPv4 interface, **không phải địa chỉ đích**.
-3. Kiểm tra `ss -ltnp 'sport = :9000'`; xử lý xung đột port nếu đã có dịch vụ khác.
-4. Kiểm tra hosts.toml có `server-01`, `server-02`, enabled=true.
-5. Chạy `uv run python -m network_monitor.admin --config config/admin.toml`.
-6. Xác nhận `ss -ltnp 'sport = :9000'`, xem `tail -f logs/admin.log`.
+Sau khi Codex hoàn thành implementation và local testing, người phát triển đã thực hiện kiểm thử trên môi trường triển khai thực tế.
 
-### Agent VM 01
+Admin được chạy trên máy thật Linux.
 
-1. Chuyển/cập nhật source, chạy `uv sync --locked`.
-2. Sửa config/agent.toml: id=`server-01`, name=`Ubuntu Server 01`,
-   server.host là IPv4 Admin vừa xác định, port=9000. Không đổi NAT/DHCP.
-3. Kiểm tra `ip -4 addr`, `ip route`, `ip route get <ADMIN_IP>`.
-4. Kiểm tra TCP nếu nc có sẵn: `nc -vz <ADMIN_IP> 9000`.
-   Hoặc dùng standard library:
+Monitoring Agent được chạy trên máy ảo Ubuntu Server.
 
-   ```bash
-   uv run python -c 'import socket; s=socket.create_connection(("<ADMIN_IP>",9000),5); print(s.getpeername()); s.close()'
-   ```
+Giữ nguyên cấu hình NAT và DHCP đã thiết lập từ Phase 01.
 
-5. Chạy `uv run python -m network_monitor.agent --config config/agent.toml --connect`.
-6. Xem `tail -f logs/agent.log`; phải có Registered with Admin và Admin registered ID.
-   Để xem từng snapshot/heartbeat, tạm đặt logging.level="DEBUG" phía Admin rồi
-   restart; kiểm tra ID/timestamp liên tục, sau đó trả INFO để hạn chế log.
+### TCP Connection và Registration
 
-### Agent VM 02
+Admin được khởi động bằng:
 
-Lặp các bước trên với id=`server-02`, name=`Ubuntu Server 02`, cùng địa chỉ Admin.
-Hai VM có thể cùng IP `10.0.2.15` trong NAT riêng; ID khác nhau vẫn phân biệt được.
-Không dùng `10.0.2.15` như địa chỉ Admin. Không cần hai VM liên lạc với nhau.
+```bash
+uv run python -m network_monitor.admin \
+    --config config/admin.toml \
+    --hosts config/hosts.toml
+```
 
-### Recovery thủ công
+Log thực tế ghi nhận:
 
-Dừng Admin khi hai Agent chạy; quan sát retry logs. Khởi động lại Admin, xác nhận
-hai ID register lại và DEBUG snapshots tiếp tục. Dừng một Agent, kiểm tra Agent
-còn lại vẫn gửi. Ctrl+C dừng tất cả, kiểm tra `ss` và process không còn chạy.
+```text
+2026-12-06 18:25:46,818 INFO network_monitor.admin.server:
+Server listening on 0.0.0.0:9000
 
-Nếu lỗi: kiểm tra route, IP đích từ VM, firewall hiện tại và listening socket,
-sau đó kiểm tra TCP connectivity. Lệnh nc kết nối không register nên server có
-thể ghi disconnect/timeout, đây không phải lỗi collector. Không tự đổi firewall,
-NAT, DHCP; không yêu cầu static IP, bridge, host-only hay port forwarding.
-Địa chỉ Admin có thể đổi theo DHCP: cập nhật cấu hình khi cần.
+2026-12-06 18:28:47,887 INFO network_monitor.admin.server:
+Agent connected: ('192.168.41.105', 39966)
 
-## 24. Checklist
+2026-12-06 18:28:47,888 INFO network_monitor.admin.server:
+Agent disconnected: None
 
-- [x] TCP client/server, protocol v1, UTF-8 JSON và length prefix.
-- [x] Partial reads/sendall, EOF/deadline, size/JSON/schema validation.
-- [x] Allowlist, register/ACK, duplicate ID và ID consistency.
-- [x] Full schema 1 snapshot, collector/baseline không thay đổi.
-- [x] Heartbeat/ACK/timeout, reconnect và Admin restart recovery.
-- [x] Latest buffer hữu hạn, offline collection, hai transport connections.
-- [x] Protocol error isolation, bounded workers, graceful shutdown.
-- [x] Standalone CLI regression, tests mới, đo coverage và runtime.
-- [x] README và một tài liệu bàn giao Phase 03; không tạo docs JSON riêng.
-- [x] Không triển khai Phase 04/TUI, không commit/push.
-- [ ] VM01 network verification thực tế.
-- [ ] VM02 network verification thực tế.
-- [ ] Recovery thực tế với Admin và hai VM.
+2026-12-06 18:29:35,369 INFO network_monitor.admin.server:
+Agent connected: ('192.168.41.105', 34580)
 
-## 25. Phase 04 readiness
+2026-12-06 18:29:35,371 INFO network_monitor.admin.server:
+Agent registered: server-01
+```
 
-`TCPServer(config, allowed_ids, on_metrics)` cung cấp callback envelope đã validate.
-Có thể bổ sung Registry, Session Manager và Metrics Store trên transport này;
-không phải thay protocol. Phase 04 cần định nghĩa callback lifecycle/status API,
-đồng bộ state và retention, không dựa trực tiếp vào dict sessions nội bộ. Chỉ
-chuyển trạng thái VM verification khi đã thực hiện checklist thực tế ở trên.
+Kết quả xác nhận:
+
+- Admin TCP Server đã khởi động thành công.
+- Port 9000 có thể được truy cập từ máy ảo.
+- Agent thiết lập TCP connection thành công.
+- Agent ID server-01 được đăng ký thành công.
+
+Connection đóng với ID bằng None là connection chưa hoàn tất registration, phù hợp với trường hợp kiểm tra TCP bằng nc.
+
+Địa chỉ và source port trong log không được sử dụng làm định danh Agent.
+
+### Metrics Transmission Verification
+
+Ban đầu Admin sử dụng logging level INFO nên chỉ hiển thị các sự kiện startup, connection và registration.
+
+Sau khi chuyển logging level thành DEBUG, người phát triển đã xác nhận Admin nhận được snapshot từ Agent.
+
+Điều này xác nhận tầng truyền dữ liệu giữa máy ảo và máy thật hoạt động thành công.
+
+Không cần hiển thị trực tiếp thông số CPU, RAM, Disk, Network hoặc Process List trong Phase 03.
+
+Việc hiển thị thông số tổng quan và chi tiết thuộc phạm vi Phase 05 và Phase 06.
+
+### Automatic Reconnection Verification
+
+Người phát triển đã thực hiện khởi động lại Admin trong khi Agent đang hoạt động.
+
+Kết quả thực tế:
+
+- Agent phát hiện sự gián đoạn kết nối.
+- Agent không cần được khởi động lại thủ công.
+- Agent tự động kết nối lại thành công khi Admin hoạt động trở lại.
+
+Cơ chế automatic reconnection đã được xác nhận trên môi trường máy thật và máy ảo, ngoài kết quả integration tests cục bộ trước đó.
+
+### Tổng hợp kết quả kiểm thử thực tế
+
+| Hạng mục | Kết quả |
+|---|---|
+| Admin TCP Server startup | Passed |
+| TCP connectivity từ VM | Passed |
+| Agent registration | Passed |
+| Agent ID validation | Passed đối với server-01 |
+| DEBUG logging | Passed |
+| Snapshot transmission | Passed |
+| Admin snapshot reception | Passed |
+| Admin restart | Passed |
+| Automatic reconnection | Passed |
+| NAT/DHCP compatibility | Passed |
+| Hai Agent đồng thời trên hai VM | Chưa ghi nhận riêng |
+| Connection isolation trên hai VM | Chưa ghi nhận riêng |
+
+Hai trường hợp multiple simultaneous connections và connection isolation đã vượt qua integration tests sử dụng TCP thật trên máy phát triển.
+
+Chưa có benchmark riêng trên từng VM hoặc số liệu định lượng recovery time thực tế qua NAT.
+
+Các kết quả đã xác nhận đủ để tiếp tục triển khai Phase 04.
+
+---
+
+## 23. Known Limitations
+
+- Chưa triển khai TLS.
+- Chưa có authentication hoặc cryptographic authorization.
+- Agent allowlist không có khả năng chống giả mạo Agent ID.
+- Không triển khai trực tiếp trên Internet.
+- Chỉ hỗ trợ địa chỉ IPv4 dạng số ở TCP Client.
+- Chưa hỗ trợ hostname, DNS hoặc IPv6.
+- Không có compression hoặc delta encoding.
+- Không có ACK riêng cho từng metrics message.
+- Không đảm bảo exactly-once delivery.
+- Không lưu lịch sử metrics khi mất kết nối.
+- Không có disk buffering.
+- Không hỗ trợ remote commands.
+- Full snapshot có thể chứa thông tin process, username, command và network; chỉ sử dụng trong mạng tin cậy.
+- Thread-per-connection có giới hạn mặc định 32.
+- Chưa benchmark khả năng hoạt động với 32 Agent đồng thời.
+- Callback xử lý metrics phải hoàn thành nhanh.
+- Frame lớn trên đường truyền chậm có thể gây I/O timeout.
+- Benchmark 5 phút chưa thay thế soak test nhiều giờ hoặc nhiều ngày.
+- Chưa có benchmark riêng trên từng VM thực tế.
+- Chưa ghi nhận riêng kết quả kiểm thử đồng thời hai Agent trên hai VM.
+- Chưa triển khai Agent Registry nghiệp vụ.
+- Chưa triển khai Metrics Store.
+- Chưa triển khai Historical Metrics Buffer.
+- Chưa triển khai Textual TUI.
+
+Các giới hạn trên không ngăn cản việc tiếp tục triển khai Phase 04.
+
+---
+
+## 24. Kết quả Phase 03
+
+- [x] Hoàn thành TCP Client.
+- [x] Hoàn thành TCP Server.
+- [x] Hoàn thành Message Protocol version 1.
+- [x] Hoàn thành JSON Encoding và Decoding.
+- [x] Hoàn thành Length-Prefixed Framing.
+- [x] Hoàn thành Partial Read và Partial Write Handling.
+- [x] Hoàn thành Message Size Validation.
+- [x] Hoàn thành Protocol và Schema Validation.
+- [x] Hoàn thành Agent Registration.
+- [x] Hoàn thành Registration Acknowledgement.
+- [x] Hoàn thành Agent Allowlist.
+- [x] Hoàn thành Duplicate Agent ID Detection.
+- [x] Hoàn thành Full System Metrics Transmission.
+- [x] Hoàn thành Collector Integration.
+- [x] Hoàn thành Latest Snapshot Buffer.
+- [x] Hoàn thành Offline Collection.
+- [x] Hoàn thành Heartbeat.
+- [x] Hoàn thành Heartbeat Acknowledgement.
+- [x] Hoàn thành Heartbeat Timeout Detection.
+- [x] Hoàn thành Automatic Reconnection.
+- [x] Hoàn thành Connection Lifecycle Management.
+- [x] Hoàn thành Multiple TCP Connections ở tầng transport.
+- [x] Hoàn thành Protocol Error Isolation.
+- [x] Hoàn thành Admin CLI.
+- [x] Hoàn thành Agent Network Mode.
+- [x] Bảo toàn Agent Standalone Mode.
+- [x] Hoàn thành Graceful Shutdown.
+- [x] Hoàn thành 220 Unit và Integration Tests.
+- [x] Đạt Code Coverage 99,57%.
+- [x] Hoàn thành Ruff check và format check.
+- [x] Hoàn thành Repeated Integration Testing.
+- [x] Hoàn thành Runtime Benchmark 5 phút.
+- [x] Xác nhận TCP connectivity trên máy ảo thực tế.
+- [x] Xác nhận Agent Registration trên máy ảo thực tế.
+- [x] Xác nhận Admin nhận snapshot từ máy ảo.
+- [x] Xác nhận DEBUG logging.
+- [x] Xác nhận Automatic Reconnection khi Admin khởi động lại.
+- [x] Giữ nguyên NAT và DHCP.
+- [x] Giữ nguyên System Metrics Collector.
+- [x] Giữ nguyên SystemMetricsSnapshot schema version 1.
+- [x] Không bổ sung dependency mới.
+- [x] Không thay đổi uv.lock.
+- [x] Hoàn thành README và tài liệu Phase 03.
+- [ ] Kiểm chứng riêng Agent 02 trên VM thực tế.
+- [ ] Kiểm chứng đồng thời hai Agent trên hai VM thực tế.
+- [ ] Kiểm chứng connection isolation trên hai VM thực tế.
+- [ ] Git commit Phase 03 nếu chưa thực hiện.
+
+Trạng thái:
+
+**Phase 03 — Implementation & Local Testing Completed, VM Connectivity, Metrics Transmission & Reconnection Verified.**
+
+Đủ điều kiện chuyển sang Phase 04.
+
+---
+
+## 25. Lộ trình phát triển
+
+| Phase | Nội dung | Trạng thái |
+|---|---|---|
+| 01 | Project Initialization | Completed |
+| 02 | System Metrics Collector | Runtime Verified |
+| 03 | TCP Socket & Protocol | Implemented & VM Connectivity Verified |
+| 04 | Multi-Agent System | Next |
+| 05 | TUI — Server Overview | Pending |
+| 06 | TUI — Server Detail | Pending |
+| 07 | Deployment & Testing | Pending |
+| 08 | Documentation & Report | Pending |
+
+Ba trong tám giai đoạn đã hoàn thành phần triển khai.
+
+Tiến độ theo số lượng giai đoạn: 37,5%.
+
+---
+
+## 26. Giai đoạn tiếp theo — Multi-Agent System
+
+Phase 04 tập trung xây dựng tầng quản lý nhiều Agent trên Admin Monitor.
+
+Phase 03 đã hoàn thành tầng TCP transport nhưng chưa xây dựng hệ thống quản lý Agent ở mức nghiệp vụ.
+
+Kiến trúc mục tiêu Phase 04:
+
+```text
+Monitoring Agents
+        |
+        | TCP / JSON
+        v
+Admin TCP Server
+        |
+        v
+Protocol Validation
+        |
+        v
+Multi-Agent Manager
+        |
+        ├── Agent Registry
+        ├── Session Manager
+        ├── Status Manager
+        ├── Metrics Store
+        └── Historical Metrics Buffer
+                    |
+                    v
+              Data Provider
+                    |
+                    v
+              Textual TUI
+              (Phase 05/06)
+```
+
+### Các thành phần cần triển khai
+
+| Thành phần | Chức năng |
+|---|---|
+| Agent Registry | Quản lý danh sách các máy đã đăng ký |
+| Session Manager | Quản lý phiên kết nối của từng Agent |
+| Status Manager | Theo dõi trạng thái Online/Offline |
+| Metrics Store | Lưu snapshot mới nhất của từng Agent |
+| Historical Metrics Buffer | Lưu lịch sử thông số có giới hạn |
+| Thread-safe State Management | Đồng bộ dữ liệu giữa các connection threads |
+| Data Provider | Cung cấp dữ liệu thống nhất cho TUI |
+| Lifecycle Callbacks | Thông báo registration, disconnect, timeout và reconnect |
+
+### Các yêu cầu
+
+- Tái sử dụng toàn bộ TCP transport từ Phase 03.
+- Không viết lại TCP Client hoặc TCP Server nếu không cần thiết.
+- Giữ nguyên Message Protocol version 1.
+- Giữ nguyên SystemMetricsSnapshot schema version 1.
+- Sử dụng Agent ID làm định danh duy nhất.
+- Sử dụng `config/hosts.toml` làm danh sách máy được giám sát.
+- Quản lý Agent Online và Offline.
+- Lưu snapshot mới nhất của từng Agent trong bộ nhớ.
+- Giữ lại snapshot gần nhất khi Agent mất kết nối và đánh dấu dữ liệu cũ.
+- Xây dựng historical metrics buffer có giới hạn để phục vụ biểu đồ.
+- Quản lý timestamp nhận dữ liệu tại Admin.
+- Phân biệt timestamp từ Agent và thời điểm Admin nhận snapshot.
+- Xây dựng lifecycle callback hoặc status API phù hợp.
+- Tái sử dụng `on_metrics(envelope)` làm điểm tiếp nhận dữ liệu đã validate.
+- Không truy cập trực tiếp dictionary sessions nội bộ của TCP Server từ tầng nghiệp vụ.
+- Đảm bảo thread safety.
+- Không tạo unbounded history hoặc unbounded queue.
+- Không sử dụng database.
+- Không triển khai HTTP API hoặc WebSocket.
+- Không triển khai Textual TUI trong Phase 04.
+- Giữ nguyên môi trường NAT và DHCP.
+- Bổ sung unit tests, integration tests và runtime validation.
+- Tổng hợp toàn bộ kết quả vào `docs/phase-04.md`.
+
+**Mục tiêu đầu ra:** Xây dựng phần lõi Multi-Agent System có khả năng quản lý nhiều máy Linux đồng thời, theo dõi trạng thái kết nối, lưu trữ snapshot mới nhất và lịch sử metrics có giới hạn, đồng thời cung cấp interface thống nhất cho giao diện Textual TUI trong Phase 05 và Phase 06.

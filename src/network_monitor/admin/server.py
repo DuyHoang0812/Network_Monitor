@@ -5,7 +5,10 @@ import socket
 import threading
 import time
 from contextlib import suppress
+from datetime import UTC, datetime
+from uuid import uuid4
 
+from network_monitor.common.events import EventType, SessionEvent
 from network_monitor.common.protocol import (
     ProtocolError,
     close_socket,
@@ -18,16 +21,45 @@ from network_monitor.common.protocol import (
 logger = logging.getLogger(__name__)
 
 
+class _CallbackError(RuntimeError):
+    """Keep application exceptions distinct from socket/protocol failures."""
+
+
 class TCPServer:
-    def __init__(self, config, allowed_ids, on_metrics=None):
+    def __init__(self, config, allowed_ids, on_metrics=None, *, on_event=None):
         self.config = config
         self.allowed_ids = frozenset(allowed_ids)
         self.on_metrics = on_metrics or (lambda value: None)
+        self.on_event = on_event
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
         self.sessions = {}
         self.workers = {}
         self.received = self.heartbeats = self.protocol_errors = 0
+        self.callback_errors = 0
+
+    @staticmethod
+    def _callback(callback, value):
+        try:
+            callback(value)
+        except Exception as exc:
+            raise _CallbackError("Application callback failed") from exc
+
+    def _emit(self, kind, identity, session_id, envelope=None, reason=None, at=None):
+        if self.on_event is not None:
+            occurred_at, monotonic_at = at or (datetime.now(UTC), time.monotonic())
+            self._callback(
+                self.on_event,
+                SessionEvent(
+                    kind,
+                    identity,
+                    session_id,
+                    occurred_at,
+                    monotonic_at,
+                    envelope,
+                    reason,
+                ),
+            )
 
     def start(self, *, port=None):
         self.stop_event.clear()
@@ -50,6 +82,8 @@ class TCPServer:
 
     def _accept(self):
         while not self.stop_event.is_set():
+            with self.lock:
+                self._reap_workers()
             try:
                 sock, address = self.listener.accept()
             except TimeoutError:
@@ -58,6 +92,7 @@ class TCPServer:
                 break
             sock.settimeout(self.config.io_timeout)
             with self.lock:
+                self._reap_workers()
                 if (
                     len(self.workers) >= self.config.max_connections
                     or self.stop_event.is_set()
@@ -71,6 +106,12 @@ class TCPServer:
                 worker.start()
             logger.info("Agent connected: %s", address)
 
+    def _reap_workers(self):
+        """Caller holds lock. Only discard threads that have actually exited."""
+        for sock, worker in list(self.workers.items()):
+            if not worker.is_alive():
+                del self.workers[sock]
+
     def _send(self, sock, kind, identity, payload=None):
         send_message(
             sock, message(kind, identity, payload), self.config.max_message_size
@@ -78,6 +119,9 @@ class TCPServer:
 
     def _handle(self, sock):
         identity = None
+        session_id = None
+        reason = "connection_error"
+        deadline = None
         try:
             value = recv_message(
                 sock,
@@ -100,10 +144,13 @@ class TCPServer:
                     "Registration rejected: %s (unknown or duplicate ID)", identity
                 )
                 return
+            session_id = uuid4().hex
+            self._emit(EventType.REGISTERED, identity, session_id, value)
             logger.info("Agent registered: %s", identity)
             deadline = time.monotonic() + self.config.heartbeat_timeout
             while not self.stop_event.is_set():
                 value = recv_message(sock, deadline, self.config.max_message_size)
+                received_at = datetime.now(UTC), time.monotonic()
                 require(value["agent_id"] == identity, detail="Agent ID changed")
                 kind = value["type"]
                 if kind == "heartbeat":
@@ -111,6 +158,9 @@ class TCPServer:
                     self._send(sock, "heartbeat_ack", identity)
                     with self.lock:
                         self.heartbeats += 1
+                    self._emit(
+                        EventType.HEARTBEAT, identity, session_id, at=received_at
+                    )
                     logger.debug("Heartbeat: %s", identity)
                 elif kind == "metrics":
                     with self.lock:
@@ -120,14 +170,19 @@ class TCPServer:
                         identity,
                         value["payload"]["timestamp"],
                     )
-                    self.on_metrics(value)
+                    self._emit(
+                        EventType.METRICS, identity, session_id, value, at=received_at
+                    )
+                    self._callback(self.on_metrics, value)
                 elif kind == "disconnect":
+                    reason = "graceful_disconnect"
                     break
                 else:
                     raise ProtocolError(
                         "unexpected_message", "Unexpected message after registration"
                     )
         except ProtocolError as exc:
+            reason = "protocol_failure"
             with self.lock:
                 self.protocol_errors += 1
             logger.warning("Protocol error: %s %s", exc.code, exc)
@@ -139,15 +194,43 @@ class TCPServer:
                     {"code": exc.code, "message": str(exc)},
                 )
         except (OSError, EOFError) as exc:
+            if (
+                isinstance(exc, TimeoutError)
+                and deadline is not None
+                and time.monotonic() >= deadline
+            ):
+                reason = "heartbeat_timeout"
+            elif isinstance(exc, EOFError):
+                reason = "unexpected_eof"
+            elif isinstance(exc, ConnectionResetError):
+                reason = "connection_reset"
             logger.debug("Connection ended: %s %s", identity, exc)
         except Exception:
+            reason = "callback_failure"
+            with self.lock:
+                self.callback_errors += 1
             logger.exception("Session callback failed: %s", identity)
         finally:
             close_socket(sock)
             with self.lock:
                 if self.sessions.get(identity) is sock:
                     del self.sessions[identity]
-                self.workers.pop(sock, None)
+            # A new session may register now. Consumers must check session ownership.
+            # Keep this worker tracked until its final callback has completed so stop()
+            # joins it too. External callbacks never run under the transport lock.
+            try:
+                if session_id is not None:
+                    self._emit(
+                        EventType.DISCONNECTED,
+                        identity,
+                        session_id,
+                        reason="admin_shutdown" if self.stop_event.is_set() else reason,
+                    )
+            except Exception:
+                with self.lock:
+                    self.callback_errors += 1
+                logger.exception("Disconnect callback failed: %s", identity)
+            # The accept loop/stop reaps this worker only after it has exited.
             logger.info("Agent disconnected: %s", identity)
 
     def stop(self):
@@ -161,4 +244,6 @@ class TCPServer:
         deadline = time.monotonic() + 3
         for _, thread in workers:
             thread.join(max(0, deadline - time.monotonic()))
+        with self.lock:
+            self._reap_workers()
         logger.info("Server shutdown")
