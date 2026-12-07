@@ -1,0 +1,21 @@
+[Unit]
+Description=Network Monitor Agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=network-monitor
+Group=network-monitor
+WorkingDirectory=/opt/network-monitor
+ExecStart=/opt/network-monitor/.venv/bin/python -m network_monitor.agent --config /opt/network-monitor/config/agent.toml --connect
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+UMask=0027
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -5,6 +5,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from types import FrameType
 
@@ -31,9 +32,16 @@ class _AgentStopEvent(threading.Event):
         return self.interrupted or super().is_set()
 
     def wait(self, timeout: float | None = None) -> bool:
-        if self.interrupted:
-            return True
-        return super().wait(timeout) or self.interrupted
+        # Signal handlers only assign a flag. Poll it without shortening the
+        # caller's collection deadline or waiting an entire long interval.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return self.is_set()
+            if super().wait(0.1 if remaining is None else min(0.1, remaining)):
+                return True
+        return True
 
 
 def _number(value: float | None, unit: str = "") -> str:

@@ -233,8 +233,12 @@ def load_admin_logging(path: Path):
     with path.open("rb") as stream:
         data = tomllib.load(stream)
     settings = data.get("logging", {})
+    if not isinstance(settings, dict):
+        raise TypeError("[logging] must be a table")
     level = settings.get("level", "INFO")
     if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
         raise ValueError("Invalid logging level")
     file = settings.get("file")
+    if file is not None and (not isinstance(file, str) or not file.strip()):
+        raise ValueError("[logging].file must be a non-empty path")
     return AgentConfig("admin", "Admin", 1, level, Path(file) if file else None)

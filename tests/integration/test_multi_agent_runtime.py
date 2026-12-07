@@ -63,6 +63,9 @@ class Rig:
             )
 
     def raw(self, identity="one", accepted=True):
+        previous_session = (
+            self.provider.get_agent(identity).agent.session_id if accepted else None
+        )
         sock = socket.create_connection(self.server.address, timeout=2)
         send_message(
             sock,
@@ -79,7 +82,15 @@ class Rig:
         ack = recv_message(sock, time.monotonic() + 2)
         assert ack["payload"]["accepted"] == accepted
         if accepted:
-            self.wait(lambda: self.provider.get_agent_status(identity) == "ONLINE")
+            # The wire ACK precedes the REGISTERED callback. A retiring session
+            # can still be ONLINE here, so wait for this connection's generation.
+            self.wait(
+                lambda: (
+                    self.provider.get_agent_status(identity) == "ONLINE"
+                    and self.provider.get_agent(identity).agent.session_id
+                    != previous_session
+                )
+            )
         return sock
 
     def metrics(self, sock, identity="one", cpu=12.5):
