@@ -10,6 +10,7 @@ from textual.widgets import ListItem, ListView, Static
 
 from network_monitor.admin.models import AgentOverview
 from network_monitor.admin.provider import DataProvider
+from network_monitor.tui.detail import DetailScreen
 from network_monitor.tui.formatting import (
     disk_usage,
     freshness,
@@ -62,34 +63,6 @@ class ServerItem(ListItem):
         )
         text.append(f"   Received: {metrics_age(row.metrics_age)}")
         self.content.update(text)
-
-
-class DetailScreen(Screen):
-    BINDINGS: ClassVar = [("q", "app.pop_screen", "Back")]
-
-    def __init__(self, provider: DataProvider, agent_id: str):
-        super().__init__()
-        self.provider = provider
-        self.agent_id = agent_id
-
-    def compose(self):
-        yield Static("NETWORK MONITOR — Server Detail", classes="header")
-        yield Static(id="detail")
-        yield Static("q Back", classes="footer")
-
-    def on_mount(self):
-        self.update_identity()
-        self.set_interval(self.app.refresh_interval, self.update_identity)
-
-    def update_identity(self):
-        row = self.provider.get_agent(self.agent_id)
-        self.query_one("#detail", Static).update(
-            Text(
-                f"Agent: {safe(row.agent.display_name)}\nAgent ID: {safe(self.agent_id)}\n"
-                f"Status: {row.agent.status}\n\nFull Server Detail Dashboard\n"
-                "will be implemented in Phase 06."
-            )
-        )
 
 
 class OverviewScreen(Screen):

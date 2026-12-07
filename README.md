@@ -6,8 +6,9 @@
 - **Phase 02 — Implementation & Local Testing Completed, VM Runtime Verified.**
 - Phase 03: TCP transport đã triển khai; xem kết quả local verification và VM checklist trong tài liệu bàn giao.
 - Phase 04: Multi-Agent Manager, bounded metrics/history, read-only Data Provider và diagnostic CLI đã triển khai; local tests/benchmark 5 phút passed, VM verification pending.
-- Phase 05: TUI Server Overview đã triển khai; manual VM verification chờ xác nhận.
-- Phase 06–08: chưa triển khai.
+- Phase 05: TUI Server Overview đã hoàn thành và được xác nhận trên hai VM.
+- Phase 06: TUI Server Detail đã triển khai; manual VM verification đang chờ xác nhận.
+- Phase 07–08: chưa triển khai.
 
 Phase 02 thu thập System, CPU, RAM/Swap, Disk, Network và toàn bộ Process List
 bằng psutil; xuất tóm tắt hoặc JSON Lines. Không cần Admin Server hay quyền root.
@@ -148,7 +149,7 @@ RX/TX, uptime, process count chỉ hiển thị số và đơn vị. Disk đại
 root `/`; không có dữ liệu root thì N/A. Network dùng IEC units (1024).
 
 - Arrow Up/Down: chọn Server (dấu `>`).
-- Enter: mở Server Detail placeholder, kể cả Server OFFLINE.
+- Enter: mở Server Detail của Agent được chọn, kể cả Server OFFLINE.
 - q tại detail: quay lại, giữ selection và scroll; q tại Overview: thoát Admin.
 - Ctrl+C: thoát an toàn, đóng TCPServer và khôi phục terminal.
 
@@ -168,7 +169,29 @@ reconnect chỉ trở lại FRESH khi nhận snapshot mới. N/A khác giá tr�
 Console logging được tắt trong TUI, file logging giữ nguyên. --tui và --status
 không thể dùng chung; default server mode và diagnostic CLI giữ nguyên.
 
-Giới hạn Phase 05: detail chỉ là placeholder; chưa có charts, process list,
-commands, authentication/TLS hay reload hosts trong phiên. Chu kỳ TUI dùng
+Chu kỳ TUI dùng
 --refresh-interval (mặc định 1.0), chưa đọc [tui].refresh_interval trong TOML.
 Xem [Phase 05](docs/phase-05.md) cho kiến trúc, tests và checklist hai VM.
+
+## TUI Server Detail — Phase 06
+
+Trong Overview, chọn Agent bằng Up/Down rồi nhấn Enter. Dashboard gồm CPU ở
+hàng trên, Memory/Disks ở hàng giữa, Network ở hàng dưới. Terminal nhỏ chuyển
+sang bố cục cuộn dọc. CPU per-core và partitions có vùng cuộn riêng.
+
+- `q`: quay về Overview, giữ Agent selection và scroll.
+- `p`: chuyển Resource Dashboard / full Process List.
+- `Left` / `Right`: chọn interface trước/sau; `All` là aggregate của Collector.
+- `Tab`, `Up` / `Down`: chuyển focus và cuộn nội dung.
+- Trong Process View: `c` sort CPU giảm dần, `m` sort Memory giảm dần;
+  Up/Down chọn process, Page Up/Page Down cuộn bảng, Left/Right cuộn ngang.
+- `Ctrl+C`: thoát Admin an toàn; `q` tại Overview cũng thoát ứng dụng.
+
+Biểu đồ dùng bounded history hiện có, không thêm sample khi UI refresh.
+Network charts luôn ghi **aggregate**, ngay cả khi số liệu hiện tại bên phải
+đang hiển thị một interface. Các session có khoảng ngắt; snapshot và history
+được giữ khi Agent OFFLINE. CPU model/temperature không có trong schema v1.
+
+Admin và Agent tiếp tục dùng các lệnh startup phía trên; không thay đổi cấu hình
+NAT/DHCP hay protocol. Xem [Phase 06](docs/phase-06.md) cho thiết kế, thuật toán,
+kết quả automated tests và checklist manual còn chờ xác nhận trên hai VM.

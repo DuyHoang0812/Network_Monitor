@@ -32,4 +32,3 @@ config/secrets.toml
 .idea/
 
 docs/*
-!docs/phase-05.md

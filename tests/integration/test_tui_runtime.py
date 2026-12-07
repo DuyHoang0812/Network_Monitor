@@ -9,7 +9,7 @@ from network_monitor.admin.manager import MultiAgentManager
 from network_monitor.admin.provider import DataProvider
 from network_monitor.admin.server import TCPServer
 from network_monitor.common.config import ConnectionConfig, HostConfig
-from network_monitor.common.models import SystemMetricsSnapshot
+from network_monitor.common.models import ProcessInfo, SystemMetricsSnapshot
 from network_monitor.common.protocol import message, recv_message, send_message
 from network_monitor.tui.app import NetworkMonitorApp
 
@@ -52,15 +52,35 @@ def test_two_agents_disconnect_reconnect_and_cleanup():
                 sock = connect(identity)
                 snap = SystemMetricsSnapshot(identity, identity, "2026-12-07T00:00:00Z")
                 snap.cpu.usage_percent = cpu
+                snap.processes.items = [
+                    ProcessInfo(1 if identity == "one" else 2, name=identity)
+                ]
                 send_message(sock, message("metrics", identity, snap.to_dict()))
             await wait_for(lambda: screen.items_by_id["two"].row.cpu_percent == 25)
             assert screen.items_by_id["one"].row.cpu_percent == 12.5
+            await pilot.press("enter")
+            detail = app.screen
+            assert detail.cpu.data["usage_percent"] == 12.5
+            await pilot.press("p")
+            assert detail.processes.table.get_row_at(0)[1].plain == "one"
+            # Another Agent continues accumulating history while this view is open.
+            snap = SystemMetricsSnapshot("two", "two", "2026-12-07T00:00:00Z")
+            snap.cpu.usage_percent = 26
+            snap.processes.items = [ProcessInfo(2, name="two")]
+            send_message(sockets[1], message("metrics", "two", snap.to_dict()))
+            await wait_for(lambda: len(provider.get_history("two")) == 2)
+            assert detail.processes.table.get_row_at(0)[1].plain == "one"
+            await pilot.press("p")
             send_message(sockets[0], message("disconnect", "one"))
             await wait_for(
                 lambda: screen.items_by_id["one"].row.agent.status == "OFFLINE"
             )
             assert screen.items_by_id["one"].row.stale
             assert screen.items_by_id["one"].row.cpu_percent == 12.5
+            await wait_for(
+                lambda: "OFFLINE" in detail.query_one("#detail-identity").render().plain
+            )
+            assert detail.cpu.data["usage_percent"] == 12.5
             sock = connect("one")
             await wait_for(
                 lambda: screen.items_by_id["one"].row.agent.status == "ONLINE"
@@ -71,8 +91,20 @@ def test_two_agents_disconnect_reconnect_and_cleanup():
             send_message(sock, message("metrics", "one", snap.to_dict()))
             await wait_for(lambda: screen.items_by_id["one"].row.cpu_percent == 13)
             assert not screen.items_by_id["one"].row.stale
+            await wait_for(lambda: detail.cpu.data["usage_percent"] == 13)
+            assert len(detail.query_one("#cpu-history").history) == 2
+            assert (
+                len({s.session_id for s in detail.query_one("#cpu-history").history})
+                == 2
+            )
             thread = server.thread
-            await pilot.press("enter", "q")
+            await pilot.press("q", "down", "enter")
+            assert app.screen.agent_id == "two"
+            assert app.screen.cpu.data["usage_percent"] == 26
+            assert len(app.screen.query_one("#cpu-history").history) == 2
+            await pilot.press("p")
+            assert app.screen.processes.table.get_row_at(0)[1].plain == "two"
+            await pilot.press("q")
             assert server.thread is thread and thread.is_alive()
             await pilot.press("q")
 

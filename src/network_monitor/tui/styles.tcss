@@ -7,4 +7,32 @@ ServerItem { height: auto; border: solid #505050; margin-bottom: 1; padding: 0 1
 ServerItem > Static { height: auto; }
 ListView > ServerItem.--highlight { background: #303030; border: solid #aaaaaa; }
 #empty { height: 1fr; padding: 1; }
-#detail { height: 1fr; padding: 1; }
+DetailScreen { background: #262930; color: #d7dae0; }
+#detail-identity { height: auto; max-height: 5; }
+DetailScreen .footer { background: #262930; color: #8e98a4; }
+#dashboard { height: 1fr; }
+#cpu, #network, #middle-row { height: 1fr; min-height: 10; }
+ResourcePanel { border: solid #778b78; padding: 0; }
+ResourcePanel:focus-within { border: solid #b1b8bd; }
+#memory { width: 1fr; border: solid #9c967e; }
+#disks { width: 1fr; border: solid #9c967e; }
+#network { border: solid #92849e; }
+.split { height: 1fr; }
+HistoryChart { width: 1fr; height: 1fr; overflow: hidden; }
+#cpu-scroll { width: 35%; min-width: 29; }
+#network-scroll { width: 20%; min-width: 25; }
+ResourcePanel VerticalScroll { height: 1fr; }
+.resource-stats { height: auto; }
+.compact-history { height: 2; }
+.disk-history { height: 4; }
+#processes { height: 1fr; }
+#processes > Static { height: auto; }
+#processes DataTable { height: 1fr; background: #262930; }
+.compact #cpu { height: 14; }
+.compact #middle-row { height: 28; layout: vertical; }
+.compact #memory, .compact #disks { width: 1fr; height: 14; }
+.compact #network { height: 15; }
+.narrow .split { layout: vertical; }
+.narrow #cpu, .narrow #network { height: 25; }
+.narrow #cpu-scroll, .narrow #network-scroll { width: 1fr; min-width: 0; height: 15; }
+.narrow HistoryChart { height: 8; }
