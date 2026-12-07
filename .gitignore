@@ -31,4 +31,5 @@ config/secrets.toml
 .vscode/
 .idea/
 
-docs/
+docs/*
+!docs/phase-05.md

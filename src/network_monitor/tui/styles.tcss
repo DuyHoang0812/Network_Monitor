@@ -1,0 +1,10 @@
+Screen { background: #121212; color: #dddddd; }
+.header { height: 1; background: #242424; text-style: bold; }
+.footer { dock: bottom; height: 1; background: #242424; }
+#summary { height: 2; padding: 0 1; }
+#servers { height: 1fr; background: #121212; padding: 0 1; }
+ServerItem { height: auto; border: solid #505050; margin-bottom: 1; padding: 0 1; background: #181818; }
+ServerItem > Static { height: auto; }
+ListView > ServerItem.--highlight { background: #303030; border: solid #aaaaaa; }
+#empty { height: 1fr; padding: 1; }
+#detail { height: 1fr; padding: 1; }

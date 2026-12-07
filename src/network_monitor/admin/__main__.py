@@ -1,4 +1,4 @@
-"""Admin transport CLI; signal handlers only assign a flag."""
+"""Admin CLI owns transport lifecycle for server, diagnostics and TUI modes."""
 
 import argparse
 import math
@@ -27,9 +27,11 @@ def main():
     parser = argparse.ArgumentParser(description="Network Monitor TCP Admin")
     parser.add_argument("--config", type=Path, default=Path("config/admin.toml"))
     parser.add_argument("--hosts", type=Path, default=Path("config/hosts.toml"))
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--status", action="store_true", help="Print periodic Agent diagnostics"
     )
+    mode.add_argument("--tui", action="store_true", help="Open Server Overview")
     parser.add_argument("--refresh-interval", type=float, default=1.0)
     args = parser.parse_args()
     if not math.isfinite(args.refresh_interval) or args.refresh_interval <= 0:
@@ -44,6 +46,7 @@ def main():
         sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)
     }
     server = None
+    app = None
     try:
         configure_logging(load_admin_logging(args.config))
         manager = MultiAgentManager(
@@ -55,9 +58,18 @@ def main():
             manager.allowed_ids,
             on_event=manager.on_event,
         )
-        if args.status:
+        if args.status or args.tui:
             configure_diagnostic_logging()
         server.start()
+        if args.tui:
+            from network_monitor.tui.app import NetworkMonitorApp
+
+            app = NetworkMonitorApp(provider, args.refresh_interval)
+            # Textual owns Ctrl+C; SIGTERM requests exit on its event loop.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            signal.signal(signal.SIGTERM, lambda *_: app.exit())
+            app.run()
+            return 0
         next_refresh = 0.0
         while not stopped:
             if args.status and time.monotonic() >= next_refresh:

@@ -6,7 +6,8 @@
 - **Phase 02 — Implementation & Local Testing Completed, VM Runtime Verified.**
 - Phase 03: TCP transport đã triển khai; xem kết quả local verification và VM checklist trong tài liệu bàn giao.
 - Phase 04: Multi-Agent Manager, bounded metrics/history, read-only Data Provider và diagnostic CLI đã triển khai; local tests/benchmark 5 phút passed, VM verification pending.
-- Phase 05–08: chưa triển khai.
+- Phase 05: TUI Server Overview đã triển khai; manual VM verification chờ xác nhận.
+- Phase 06–08: chưa triển khai.
 
 Phase 02 thu thập System, CPU, RAM/Swap, Disk, Network và toàn bộ Process List
 bằng psutil; xuất tóm tắt hoặc JSON Lines. Không cần Admin Server hay quyền root.
@@ -130,3 +131,44 @@ Kết quả Phase 04: **287/287 tests passed**, coverage **99,74%**, integration
 snapshots** từ hai Agent, 0 dropped/protocol/callback errors; history eviction và
 thread/file descriptor cleanup passed. Số liệu chi tiết và phạm vi phép đo ở
 [Phase 04 — Runtime benchmark](docs/phase-04.md#19-runtime-benchmark).
+
+
+## TUI Server Overview — Phase 05
+
+```bash
+uv sync --locked
+uv run python -m network_monitor.admin --config config/admin.toml --hosts config/hosts.toml --tui
+# Chu kỳ refresh mặc định 1 giây; có thể đổi bằng CLI:
+uv run python -m network_monitor.admin --config config/admin.toml --hosts config/hosts.toml --tui --refresh-interval 2
+```
+
+Overview hiển thị toàn bộ enabled Agents theo thứ tự hosts.toml, kể cả chưa từng
+kết nối. Mỗi Server là một item ngang trong danh sách cuộn dọc; CPU/RAM/disk,
+RX/TX, uptime, process count chỉ hiển thị số và đơn vị. Disk đại diện phân vùng
+root `/`; không có dữ liệu root thì N/A. Network dùng IEC units (1024).
+
+- Arrow Up/Down: chọn Server (dấu `>`).
+- Enter: mở Server Detail placeholder, kể cả Server OFFLINE.
+- q tại detail: quay lại, giữ selection và scroll; q tại Overview: thoát Admin.
+- Ctrl+C: thoát an toàn, đóng TCPServer và khôi phục terminal.
+
+Trên mỗi VM, cấu hình ID riêng server-01/server-02 và địa chỉ Admin truy cập được
+qua NAT, rồi chạy Agent như cũ:
+
+```bash
+uv run python -m network_monitor.agent --config config/agent.toml --connect
+# Theo dõi file log tại Admin trong terminal khác:
+tail -f logs/admin.log
+```
+
+ONLINE/OFFLINE là trạng thái kết nối. Metrics FRESH/STALE/NOT AVAILABLE độc lập:
+NOT AVAILABLE nghĩa là chưa có snapshot; STALE nghĩa là snapshot cũ (timeout,
+OFFLINE hoặc thuộc session trước). Snapshot cuối vẫn hiển thị khi OFFLINE;
+reconnect chỉ trở lại FRESH khi nhận snapshot mới. N/A khác giá trị thực bằng 0.
+Console logging được tắt trong TUI, file logging giữ nguyên. --tui và --status
+không thể dùng chung; default server mode và diagnostic CLI giữ nguyên.
+
+Giới hạn Phase 05: detail chỉ là placeholder; chưa có charts, process list,
+commands, authentication/TLS hay reload hosts trong phiên. Chu kỳ TUI dùng
+--refresh-interval (mặc định 1.0), chưa đọc [tui].refresh_interval trong TOML.
+Xem [Phase 05](docs/phase-05.md) cho kiến trúc, tests và checklist hai VM.
